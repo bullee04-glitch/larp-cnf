@@ -71,7 +71,7 @@ A fresh profile needs no setup edits to match your display and devices:
 | **Cullfirst** | `LARP_CULL_FIRST` (on; `0`/`off` disables) | Pipelines in the culling chain (depth pyramid, cull-count resets, meshlet culls, visibility) are waited for in full and never skipped, so indirect draws never run with another frame's cull counts. |
 | **Lockfree recording** | — (always compiled) | DispatchMesh via the cached List7, a thread-local legacy-barrier buffer, object-uploads decoupled from the registry queue lock, TLS recents on warn paths, subrender sharding (64 striped maps + TLS caches), borrowed command signatures (no COM clone per indirect call), and a published Picks snapshot rebuilt only when a span's outer boundary changes. Diagnostics builds additionally shard the DispatchX/passes/SPLIT_BY counters. |
 | **DriverCache trimmer** | `LARP_DRIVER_CACHE_TRIM` (`1` = trim every 60 s ×5 looks; `report` = measure only; other = off) | Takes cold NVIDIA DXCache mappings out of the process working set piece by piece on a below-normal worker. |
-| **Input patches** | `LARP_PAUSE_RELEASE_MOUSE`, `LARP_GAMMA_WIGGLE` | Esc releases the mouse for the pause menu (keyboard-driven menus, Esc/click recaptures); a one-step background gamma wiggle at manager start, no menu opened. |
+| **Input patch** | `LARP_PAUSE_RELEASE_MOUSE` | Esc releases the mouse for the pause menu (keyboard-driven menus, Esc/click recaptures). |
 
 ### Measured results (same save start point, 2560×1440, DLSS Ultra Quality preset M = 1968×1104 render, FG 2x, Series S, free-play A/B)
 
