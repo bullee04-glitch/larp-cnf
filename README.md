@@ -34,7 +34,8 @@ HDR look. Source only — build it yourself (see
   or HDR restores the title's stock LUT. The reference setup runs it at peak
   4000 / paper white 500 on a 455-nit 1440p HDR display.
 - **GTA V-style mouse & keyboard** — the Classic scheme mapped to GTA V PC
-  defaults (see the shipped `controls.ini` layout): WASD move, `Space`
+  defaults (the reference layout ships as
+  [`docs/controls-cnf.example.ini`](docs/controls-cnf.example.ini)): WASD move, `Space`
   sprint, `Shift` crouch, `Ctrl` reload, `R` jump/melee, `Q` cover, `F`
   enter vehicle, `E` interact, `Tab` weapon wheel, `C` look behind, arrows
   on the D-pad, mouse 1:1 look (sensitivity 0.45, ADS 1.0) with LMB
