@@ -2629,6 +2629,29 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
     Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
 }
 
+/// Keep the traversal preference consistent between sizing, builds and updates: a top
+/// level, and a bottom level that does not allow updates, prefers fast traversal (and
+/// not fast build, whose structures trace slower); every other build keeps the title's
+/// flags. `LARP_RT_FAST_TRACE=0`/`off` turns it off (the title's flags unchanged).
+fn fast_trace_flags(top: bool, flags: u32) -> u32 {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| {
+        !std::env::var("LARP_RT_FAST_TRACE").is_ok_and(|v| matches!(v.trim(), "0" | "off"))
+    });
+    fast_trace_apply(enabled, top, flags)
+}
+
+fn fast_trace_apply(enabled: bool, top: bool, flags: u32) -> u32 {
+    let allow_update = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+    if enabled && (top || flags & allow_update == 0) {
+        let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+        let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+        (flags & !fast_build) | fast_trace
+    } else {
+        flags
+    }
+}
+
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
 /// for a bottom level. The prebuild and the build make theirs here.
 fn host_inputs(
@@ -2644,7 +2667,7 @@ fn host_inputs(
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
         },
-        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(flags as i32),
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(fast_trace_flags(top, flags) as i32),
         NumDescs: if top { count } else { geometries.len() as u32 },
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
         Anonymous: if top {
@@ -5232,5 +5255,30 @@ mod live_parts_tests {
         let blob = code.expect("compiled DXBC blob");
         // SAFETY: valid COM blob returned by D3DCompile.
         assert!(unsafe { blob.GetBufferSize() } > 0);
+    }
+}
+
+#[cfg(test)]
+mod fast_trace_tests {
+    use super::*;
+
+    const ALLOW_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+    const FAST_BUILD: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+    const FAST_TRACE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+
+    #[test]
+    fn fast_trace_applies_to_top_levels_and_static_bottom_levels_only() {
+        // A top level prefers fast traversal even when it allows updates, and
+        // keeps its other flags (updates, compaction) while dropping fast build.
+        let top = ALLOW_UPDATE | FAST_BUILD | ALLOW_COMPACTION;
+        assert_eq!(fast_trace_apply(true, true, top), ALLOW_UPDATE | FAST_TRACE | ALLOW_COMPACTION);
+        // A bottom level that does not allow updates is static: same preference.
+        assert_eq!(fast_trace_apply(true, false, FAST_BUILD), FAST_TRACE);
+        // A bottom level that allows updates keeps the title's flags untouched.
+        let updatable = ALLOW_UPDATE | FAST_BUILD;
+        assert_eq!(fast_trace_apply(true, false, updatable), updatable);
+        // Disabled (LARP_RT_FAST_TRACE=0/off): nothing changes anywhere.
+        assert_eq!(fast_trace_apply(false, true, top), top);
+        assert_eq!(fast_trace_apply(false, false, FAST_BUILD), FAST_BUILD);
     }
 }

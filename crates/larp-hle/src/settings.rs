@@ -163,6 +163,83 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 /// made while the title runs takes effect at once, and [`asking`] runs
 /// every frame (the LOD scale's hold rides on it).
 static LIVE: AtomicBool = AtomicBool::new(false);
+/// Gamma wiggle (`LARP_GAMMA_WIGGLE=1`): once per run, shortly after the
+/// manager is live, the gamma choice is given one step up and, a few dozen
+/// frames later, back to the choice it started from. Same queue and file
+/// writes as a menu change ([`menu::change`]), without opening the menu.
+static GAMMA_WIGGLE_STAGE: AtomicU8 = AtomicU8::new(0);
+static GAMMA_WIGGLE_ORIG: AtomicUsize = AtomicUsize::new(usize::MAX);
+static GAMMA_WIGGLE_FRAMES: AtomicU32 = AtomicU32::new(0);
+static GAMMA_WIGGLE_SINCE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+const GAMMA_WIGGLE_DELAY_MS: u64 = 12_000;
+const GAMMA_WIGGLE_DWELL_FRAMES: u32 = 45;
+
+fn gamma_wiggle_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_GAMMA_WIGGLE").is_ok_and(|v| {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on")
+        })
+    })
+}
+
+/// `(queue_up, queue_down, next_stage)` for the wiggle's stage machine:
+/// 0 = waiting, 1 = up applied, dwell counting, 3 = done.
+fn gamma_wiggle_step(stage: u8, elapsed_ms: u64, frames_since_up: u32, queued: bool) -> (bool, bool, u8) {
+    match stage {
+        0 if elapsed_ms >= GAMMA_WIGGLE_DELAY_MS && !queued => (true, false, 1),
+        1 if frames_since_up >= GAMMA_WIGGLE_DWELL_FRAMES && !queued => (false, true, 3),
+        s => (false, false, s),
+    }
+}
+
+fn gamma_wiggle_in_asking() {
+    if !gamma_wiggle_enabled() {
+        return;
+    }
+    let since = GAMMA_WIGGLE_SINCE.get_or_init(std::time::Instant::now);
+    let stage = GAMMA_WIGGLE_STAGE.load(Ordering::Relaxed);
+    if stage == 1 && !QUEUED.load(Ordering::Relaxed) {
+        GAMMA_WIGGLE_FRAMES.fetch_add(1, Ordering::Relaxed);
+    }
+    let (up, down, next) = gamma_wiggle_step(
+        stage,
+        since.elapsed().as_millis() as u64,
+        GAMMA_WIGGLE_FRAMES.load(Ordering::Relaxed),
+        QUEUED.load(Ordering::Relaxed),
+    );
+    if !up && !down {
+        return;
+    }
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return };
+    let Some(idx) = s.opts.iter().position(|o| o.def.key == "gamma") else { return };
+    if up {
+        let (wanted, len) = {
+            let o = &s.opts[idx];
+            (o.wanted, o.def.choices.len())
+        };
+        GAMMA_WIGGLE_ORIG.store(wanted.map(|i| i + 1).unwrap_or(0), Ordering::Relaxed);
+        let to = match wanted {
+            None => Some(0),
+            Some(i) if i + 1 < len => Some(i + 1),
+            Some(_) => None,
+        };
+        println!("settings       gamma wiggle: one choice up (background, no menu)");
+        menu::change(s, idx, to);
+        GAMMA_WIGGLE_FRAMES.store(0, Ordering::Relaxed);
+    } else {
+        let enc = GAMMA_WIGGLE_ORIG.load(Ordering::Relaxed);
+        if enc == usize::MAX {
+            return;
+        }
+        let orig = if enc == 0 { None } else { Some(enc - 1) };
+        println!("settings       gamma wiggle: back to the starting choice (background, no menu)");
+        menu::change(s, idx, orig);
+    }
+    GAMMA_WIGGLE_STAGE.store(next, Ordering::Relaxed);
+}
 /// The world LOD scale the `lod_scale` option asked for, as f32 bits (`0` =
 /// nothing asked): the title's LOD start-up stores 1.0 over it and a
 /// subsystem init 0.0, and its per-frame consumer divides by it, so
@@ -282,6 +359,15 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
+        Target::RenoDx => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::RenoDxPeak => match text.trim() {
+            t if t.eq_ignore_ascii_case("auto") => Some(0.0),
+            t => t.parse::<f64>().ok().filter(|v| *v >= 200.0 && *v <= 10000.0),
+        },
+        Target::RenoDxPaperWhite => match text.trim() {
+            t if t.eq_ignore_ascii_case("auto") => Some(0.0),
+            t => t.parse::<f64>().ok().filter(|v| (80.0..=500.0).contains(v)),
+        },
         // One of the option's own values, by its text.
         Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
@@ -370,6 +456,9 @@ fn ours(target: Target, value: Option<f64>) {
         Target::HdrOutput => larp_gpu::hdr::ask_hdr(value.map(|v| v >= 0.5)),
         Target::HdrPaperWhite => larp_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
         Target::HdrPeakNits => larp_gpu::hdr::ask_max_nits(value.map(|v| v as f32)),
+        Target::RenoDx => larp_gpu::renodx::ask_mode(value.map(|v| v as u32)),
+        Target::RenoDxPeak => larp_gpu::renodx::ask_peak(value.unwrap_or(0.0)),
+        Target::RenoDxPaperWhite => larp_gpu::renodx::ask_paper_white(value),
         Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
@@ -429,6 +518,7 @@ fn ours_status(target: Target) -> String {
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
+        Target::RenoDx => larp_gpu::renodx::status(),
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
@@ -441,6 +531,8 @@ fn ours_status(target: Target) -> String {
         | Target::HdrOutput
         | Target::HdrPaperWhite
         | Target::HdrPeakNits
+        | Target::RenoDxPeak
+        | Target::RenoDxPaperWhite
         | Target::Fov(_)
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
@@ -1022,6 +1114,9 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::HdrOutput
             | Target::HdrPaperWhite
             | Target::HdrPeakNits
+            | Target::RenoDx
+            | Target::RenoDxPeak
+            | Target::RenoDxPaperWhite
             | Target::Fov(_)
             | Target::Language => None,
         }
@@ -1075,6 +1170,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::HdrOutput
             | Target::HdrPaperWhite
             | Target::HdrPeakNits
+            | Target::RenoDx
+            | Target::RenoDxPeak
+            | Target::RenoDxPaperWhite
             | Target::Fov(_)
             | Target::Language => {}
         }
@@ -1175,6 +1273,7 @@ pub unsafe fn updating(manager: usize) {
 /// update's condition.
 pub unsafe fn asking(manager: usize) {
     lod_scale_once();
+    gamma_wiggle_in_asking();
     #[cfg(feature = "diagnostics")]
     count::asked();
     if !QUEUED.load(Ordering::Acquire) {
@@ -1487,5 +1586,17 @@ mod tests {
         assert_eq!(scale_from_env("0.75"), Some(("0.75".to_owned(), 0.75)));
         assert_eq!(scale_from_env("0.2"), None);
         assert_eq!(scale_from_env("junk"), None);
+    }
+
+    #[test]
+    fn gamma_wiggle_steps_up_once_then_back() {
+        use super::gamma_wiggle_step;
+        assert_eq!(gamma_wiggle_step(0, 11_999, 0, false), (false, false, 0));
+        assert_eq!(gamma_wiggle_step(0, 12_000, 0, true), (false, false, 0));
+        assert_eq!(gamma_wiggle_step(0, 12_000, 0, false), (true, false, 1));
+        assert_eq!(gamma_wiggle_step(1, 13_000, 44, false), (false, false, 1));
+        assert_eq!(gamma_wiggle_step(1, 13_000, 45, true), (false, false, 1));
+        assert_eq!(gamma_wiggle_step(1, 13_000, 45, false), (false, true, 3));
+        assert_eq!(gamma_wiggle_step(3, 999_000, 999, false), (false, false, 3));
     }
 }

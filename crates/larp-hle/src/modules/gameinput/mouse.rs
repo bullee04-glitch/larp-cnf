@@ -144,6 +144,11 @@ static VEHICLE_AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as 
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
 /// The capture was let go because the world map opened; taken back when it closes.
 static MAP_RELEASED: AtomicBool = AtomicBool::new(false);
+/// The capture was let go by Esc for the pause menu (`pause_release_mouse` /
+/// `LARP_PAUSE_RELEASE_MOUSE`); taken back by Esc again or a click, never by
+/// mere mouse motion, so the menu is driven by the keyboard bindings.
+static PAUSE_RELEASED: AtomicBool = AtomicBool::new(false);
+static PAUSE_RELEASE_MOUSE: AtomicBool = AtomicBool::new(false);
 /// Capture handoff across the F10 settings menu open/close lifecycle (matching
 /// `MAP_RELEASED`): 0 = idle, 1 = F10 released capture before the 8 ms poll
 /// thread opened the menu, 2 = menu observed open (re-capture once it closes).
@@ -1177,6 +1182,10 @@ fn store() -> &'static Mutex<LiveStore> {
             .get("flight_mouse")
             .map(|v| on_off(v))
             .unwrap_or_else(|| std::env::var("LARP_FLIGHT_MOUSE").is_ok_and(|v| on_off(v.trim())));
+        let pause_release_mouse = custom
+            .get("pause_release_mouse")
+            .map(|v| on_off(v))
+            .unwrap_or_else(|| std::env::var("LARP_PAUSE_RELEASE_MOUSE").is_ok_and(|v| on_off(v.trim())));
         let drag_range = custom
             .get("stick_drag_range")
             .and_then(|v| v.parse::<f32>().ok())
@@ -1185,6 +1194,7 @@ fn store() -> &'static Mutex<LiveStore> {
             .unwrap_or(DEFAULT_DRAG_RANGE)
             .clamp(50.0, 5000.0);
         FLIGHT_MOUSE.store(flight_mouse, Ordering::Relaxed);
+        PAUSE_RELEASE_MOUSE.store(pause_release_mouse, Ordering::Relaxed);
         DRAG_RANGE_BITS.store(drag_range.to_bits(), Ordering::Relaxed);
         LMB_MELEE.store(lmb_melee, Ordering::Relaxed);
         ADS_SENS_BITS.store(ads_sens.to_bits(), Ordering::Relaxed);
@@ -2598,6 +2608,7 @@ pub fn handle_window_message(
     if !mnk_enabled() {
         if owns_capture(target) {
             MAP_RELEASED.store(false, Ordering::Relaxed);
+            PAUSE_RELEASED.store(false, Ordering::Relaxed);
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
             set_capture(hwnd, false);
         }
@@ -2660,6 +2671,7 @@ pub fn handle_window_message(
         && set_capture(hwnd, true)
     {
         MAP_RELEASED.store(false, Ordering::Relaxed);
+        PAUSE_RELEASED.store(false, Ordering::Relaxed);
         MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
     }
 
@@ -2682,6 +2694,7 @@ pub fn handle_window_message(
         wm::WM_KILLFOCUS => {
             if owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
                 MAP_RELEASED.store(false, Ordering::Relaxed);
+                PAUSE_RELEASED.store(false, Ordering::Relaxed);
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                 crate::mapmouse::on_focus_lost();
                 set_capture(hwnd, false);
@@ -2692,6 +2705,7 @@ pub fn handle_window_message(
             if (wparam & 0xFFFF) == 0 {
                 if owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
                     MAP_RELEASED.store(false, Ordering::Relaxed);
+                    PAUSE_RELEASED.store(false, Ordering::Relaxed);
                     MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                     crate::mapmouse::on_focus_lost();
                     set_capture(hwnd, false);
@@ -2715,6 +2729,7 @@ pub fn handle_window_message(
             };
             if target != 0 && owns_focus {
                 MAP_RELEASED.store(false, Ordering::Relaxed);
+                PAUSE_RELEASED.store(false, Ordering::Relaxed);
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                 crate::mapmouse::on_focus_lost();
                 set_capture(hwnd, false);
@@ -2728,6 +2743,7 @@ pub fn handle_window_message(
             if !owns_capture(target) {
                 if super::maps_keys() && set_capture(hwnd, true) {
                     MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+                    PAUSE_RELEASED.store(false, Ordering::Relaxed);
                     return true;
                 }
                 return false;
@@ -2835,7 +2851,18 @@ pub fn handle_window_message(
                 && !menu_open
                 && !REBIND_CAPTURING.load(Ordering::Relaxed)
             {
-                if wparam == 0x74 /* VK_F5 */ {
+                if wparam == 0x1B /* VK_ESCAPE */ && PAUSE_RELEASE_MOUSE.load(Ordering::Relaxed) {
+                    if owns_capture(target) {
+                        set_capture(hwnd, false);
+                        PAUSE_RELEASED.store(true, Ordering::Relaxed);
+                        tracing::info!("mouse: released for the pause menu (Esc); menus by keyboard, Esc again or click to recapture");
+                        return true;
+                    } else if PAUSE_RELEASED.load(Ordering::Relaxed) && set_capture(hwnd, true) {
+                        PAUSE_RELEASED.store(false, Ordering::Relaxed);
+                        tracing::info!("mouse: recaptured on resume (Esc)");
+                        return true;
+                    }
+                } else if wparam == 0x74 /* VK_F5 */ {
                     let next = !FORCE_ON_FOOT_MODE.fetch_xor(true, Ordering::SeqCst);
                     tracing::info!(active = next, "mouse: force on-foot mode toggled (F5)");
                     return true;
@@ -4492,6 +4519,8 @@ mod tests {
         mnk_live_enabled: bool,
         rebind_capturing: bool,
         map_released: bool,
+        pause_released: bool,
+        pause_release_mouse: bool,
         menu_open: bool,
         menu_capture: u8,
         mouse_buttons: u32,
@@ -4520,6 +4549,8 @@ mod tests {
                 mnk_live_enabled: MNK_LIVE_ENABLED.load(Ordering::Relaxed),
                 rebind_capturing: REBIND_CAPTURING.load(Ordering::Relaxed),
                 map_released: MAP_RELEASED.load(Ordering::Relaxed),
+                pause_released: PAUSE_RELEASED.load(Ordering::Relaxed),
+                pause_release_mouse: PAUSE_RELEASE_MOUSE.load(Ordering::Relaxed),
                 menu_open: crate::settings::is_open(),
                 menu_capture: MENU_CAPTURE.load(Ordering::Relaxed),
                 mouse_buttons: MOUSE_BUTTONS.load(Ordering::Relaxed),
@@ -4531,6 +4562,8 @@ mod tests {
             MNK_LIVE_ENABLED.store(true, Ordering::Relaxed);
             REBIND_CAPTURING.store(false, Ordering::Relaxed);
             MAP_RELEASED.store(false, Ordering::Relaxed);
+            PAUSE_RELEASED.store(false, Ordering::Relaxed);
+            PAUSE_RELEASE_MOUSE.store(false, Ordering::Relaxed);
             crate::settings::set_menu_open_for_test(false);
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
             CAPTURED.store(false, Ordering::Relaxed);
@@ -4559,6 +4592,8 @@ mod tests {
             MNK_LIVE_ENABLED.store(self.mnk_live_enabled, Ordering::Relaxed);
             REBIND_CAPTURING.store(self.rebind_capturing, Ordering::Relaxed);
             MAP_RELEASED.store(self.map_released, Ordering::Relaxed);
+            PAUSE_RELEASED.store(self.pause_released, Ordering::Relaxed);
+            PAUSE_RELEASE_MOUSE.store(self.pause_release_mouse, Ordering::Relaxed);
             crate::settings::set_menu_open_for_test(self.menu_open);
             MENU_CAPTURE.store(self.menu_capture, Ordering::Relaxed);
             MOUSE_BUTTONS.store(self.mouse_buttons, Ordering::Relaxed);
@@ -4713,6 +4748,41 @@ mod tests {
         crate::settings::set_menu_open_for_test(false);
         assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
         assert!(!mouse_captured());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn esc_releases_mouse_capture_for_pause_when_enabled() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        const TEST_RAW: usize = 0x1002;
+        let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        assert!(set_capture(hwnd, true));
+
+        // Disabled: Esc leaves capture alone.
+        assert!(!handle_window_message(hwnd, wm::WM_KEYDOWN, 0x1B, 0));
+        assert!(mouse_captured());
+
+        // Enabled: Esc releases capture for the pause menu.
+        PAUSE_RELEASE_MOUSE.store(true, Ordering::Relaxed);
+        assert!(handle_window_message(hwnd, wm::WM_KEYDOWN, 0x1B, 0));
+        assert!(!mouse_captured());
+        assert!(PAUSE_RELEASED.load(Ordering::Relaxed));
+
+        // Mere mouse motion must not recapture over the pause menu.
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(!mouse_captured());
+
+        // Esc again (resume) recaptures.
+        assert!(handle_window_message(hwnd, wm::WM_KEYDOWN, 0x1B, 0));
+        assert!(mouse_captured());
+        assert!(!PAUSE_RELEASED.load(Ordering::Relaxed));
     }
 
     #[cfg(windows)]

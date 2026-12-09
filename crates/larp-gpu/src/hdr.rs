@@ -31,6 +31,9 @@ static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
 static HDR_ASKED: AtomicU8 = AtomicU8::new(0);
 /// The paper white the settings ask for, as an `f32`'s bits; 0 nothing.
 static PAPER_WHITE_ASKED: AtomicU32 = AtomicU32::new(0);
+/// RenoDX's live paper-white override (f32 bits, 0 = none), on top of the
+/// settings row/env chain in [`paper_white`] (port from the RenoDX fork).
+static PAPER_WHITE_OVERRIDE: AtomicU32 = AtomicU32::new(0);
 /// The peak luminance the settings ask for, as an `f32`'s bits; 0 nothing
 /// (the display's own).
 static MAX_NITS_ASKED: AtomicU32 = AtomicU32::new(0);
@@ -232,6 +235,10 @@ fn env_paper_white(value: Option<&str>) -> f32 {
 /// SDR UI paper white brightness in nits on an HDR10 output: the settings'
 /// `hdr_paper_white` row, else `LARP_HDR_PAPER_WHITE` (80..=500), else 150.
 pub fn paper_white() -> f32 {
+    let over = PAPER_WHITE_OVERRIDE.load(Ordering::Relaxed);
+    if over != 0 {
+        return f32::from_bits(over);
+    }
     static NITS: OnceLock<f32> = OnceLock::new();
     let env = || {
         *NITS.get_or_init(|| {
@@ -240,6 +247,23 @@ pub fn paper_white() -> f32 {
         })
     };
     asked_nits(PAPER_WHITE_ASKED.load(Ordering::Relaxed)).unwrap_or_else(env)
+}
+
+/// RenoDX override layer (port from the RenoDX fork): while set, wins over
+/// the settings row/env in [`paper_white`]; clearing it restores that chain.
+pub fn set_paper_white(nits: f32) {
+    let bits = if nits.is_finite() { nits.clamp(80.0, 500.0).to_bits() } else { 0 };
+    PAPER_WHITE_OVERRIDE.store(bits, Ordering::Relaxed);
+}
+
+/// Clears the RenoDX paper-white override, back to the settings row/env.
+pub fn reset_paper_white() {
+    PAPER_WHITE_OVERRIDE.store(0, Ordering::Relaxed);
+}
+
+/// Peak luminance reported for the active HDR display, or `1000.0` nits.
+pub fn max_nits() -> f32 {
+    display_info().map_or(1000.0, |i| i[1]).clamp(200.0, 10_000.0)
 }
 
 fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {

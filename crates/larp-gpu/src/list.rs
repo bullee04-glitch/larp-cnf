@@ -234,6 +234,13 @@ pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
     list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).collect()
 }
 
+/// Whether the title's list `this` carries setup synchronization (a sync
+/// the host must do before its work runs: its writes are not known the way
+/// steps' are, so a split submission keeps such a list in its first group).
+pub(crate) fn has_setup_sync(this: This) -> bool {
+    !this.is_null() && unsafe { &*this.cast::<List>() }.syncs.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
 /// Runs `f` on the host list and draw state of the title's list `this`, if it is one of
 /// ours (its function table is ours) and has a host list: for work of the layer's that a
 /// hooked call of the title records in the middle of the list (`crate::rt`).
@@ -1086,41 +1093,45 @@ const UAV_BARRIER: Barrier = Barrier {
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _zone = larp_tracy::zone_fine!("list: barrier");
+    thread_local! {
+        static LEGACY: std::cell::RefCell<Vec<Barrier>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
     if let Some(list) = host_list(this)
         && !barriers.is_null()
+        && count != 0
     {
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
-        // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for every shader write before it.
-        if barriers.iter().any(|b| {
-            b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
-            host.push(UAV_BARRIER);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
-        }
-        if !host.is_empty() {
-            list.noted_barrier();
-            #[cfg(feature = "diagnostics")]
-            crate::barriers::other_barrier(list);
-            use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-            const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
-            // SAFETY: the same layout; borrowed resource pointers, never
-            // released through this slice.
-            let host = unsafe {
-                std::slice::from_raw_parts(
-                    host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
-                    host.len(),
-                )
-            };
-            // SAFETY: an open list and live resources.
-            unsafe { list.list.ResourceBarrier(host) };
-        }
+        LEGACY.with_borrow_mut(|host| {
+            host.clear();
+            host.extend(barriers.iter().filter_map(|b| host_barrier(list, b)));
+            // Buffers have host copies, not resources the barrier can name:
+            // a barrier on one waits for every shader write before it.
+            if barriers.iter().any(|b| {
+                b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
+            }) {
+                host.push(UAV_BARRIER);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+            }
+            if !host.is_empty() {
+                list.noted_barrier();
+                #[cfg(feature = "diagnostics")]
+                crate::barriers::other_barrier(list);
+                use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+                const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
+                // SAFETY: the same layout; borrowed resource pointers, never
+                // released through this slice.
+                let host = unsafe {
+                    std::slice::from_raw_parts(
+                        host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
+                        host.len(),
+                    )
+                };
+                // SAFETY: an open list and live resources.
+                unsafe { list.list.ResourceBarrier(host) };
+            }
+        });
     }
     0
 }
@@ -1875,33 +1886,73 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
     0
 }
 
-/// `DispatchX` calls since the last report line, by the value of their
-/// flags.
 #[cfg(feature = "diagnostics")]
-static DISPATCH_X: std::sync::Mutex<std::collections::BTreeMap<u32, u64>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+pub(crate) const RECORDING_SHARDS: usize = 32;
 
-/// Of the `DispatchX` calls with [`USE_THREAD_DIMENSIONS`] that reached the
-/// host since the last report line: the threads they asked for and the
-/// groups dispatched for them.
+/// Recording threads use separate counter shards while the report drains them.
 #[cfg(feature = "diagnostics")]
-static DISPATCH_X_RUN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+pub(crate) fn recording_shard() -> usize {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! { static SHARD: usize = NEXT.fetch_add(1, Relaxed) % RECORDING_SHARDS; }
+    SHARD.with(|&shard| shard)
+}
+
+/// `DispatchX` counts for the title's thread-dimension and wave-size flags,
+/// other flag combinations, and the thread and group totals that ran.
+#[cfg(feature = "diagnostics")]
+#[repr(align(64))]
+struct DispatchCounts {
+    common: [std::sync::atomic::AtomicU64; 4],
+    ran: [std::sync::atomic::AtomicU64; 2],
+    other: std::sync::Mutex<std::collections::BTreeMap<u32, u64>>,
+}
+
+#[cfg(feature = "diagnostics")]
+static DISPATCH_X: [DispatchCounts; RECORDING_SHARDS] = [const {
+    DispatchCounts {
+        common: [const { std::sync::atomic::AtomicU64::new(0) }; 4],
+        ran: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
+        other: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+    }
+}; RECORDING_SHARDS];
+
+#[cfg(feature = "diagnostics")]
+const DISPATCH_FLAGS: [u32; 4] = [0, USE_THREAD_DIMENSIONS, 0x8000, 0x8000 | USE_THREAD_DIMENSIONS];
 
 /// A `DispatchX` call with [`USE_THREAD_DIMENSIONS`] goes to the host: the
 /// threads it asked for and the groups dispatched for it.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn note_dispatch_x(threads: u64, groups: u64) {
-    DISPATCH_X_RUN[0].fetch_add(threads, std::sync::atomic::Ordering::Relaxed);
-    DISPATCH_X_RUN[1].fetch_add(groups, std::sync::atomic::Ordering::Relaxed);
+    use std::sync::atomic::Ordering::Relaxed;
+    let counts = &DISPATCH_X[recording_shard()];
+    counts.ran[0].fetch_add(threads, Relaxed);
+    counts.ran[1].fetch_add(groups, Relaxed);
 }
 
 /// The report's line of `DispatchX` calls by flags.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn dispatch_x_line(frames: f64) {
-    let by = std::mem::take(&mut *DISPATCH_X.lock().unwrap_or_else(|e| e.into_inner()));
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut by = std::collections::BTreeMap::<u32, u64>::new();
+    let mut ran = [0, 0];
+    for shard in &DISPATCH_X {
+        for (flags, count) in DISPATCH_FLAGS.into_iter().zip(&shard.common) {
+            let n = count.swap(0, Relaxed);
+            if n != 0 {
+                *by.entry(flags).or_default() += n;
+            }
+        }
+        let other = std::mem::take(&mut *shard.other.lock().unwrap_or_else(|e| e.into_inner()));
+        for (flags, n) in other {
+            *by.entry(flags).or_default() += n;
+        }
+        for (total, count) in ran.iter_mut().zip(&shard.ran) {
+            *total += count.swap(0, Relaxed);
+        }
+    }
     let by: Vec<String> = by.iter().map(|(flags, n)| format!("{flags:#x}: {:.1}", *n as f64 / frames)).collect();
-    let [threads, groups] =
-        [0, 1].map(|k| DISPATCH_X_RUN[k].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    let [threads, groups] = ran.map(|n| n as f64 / frames);
     tracing::debug!(
         "  DispatchX calls per frame by their flags: [{}]; those with bit 5 (x y z count threads) that ran asked for \
          {threads:.1} threads and {groups:.1} groups were dispatched (each count divided by the program's group size, \
@@ -1923,7 +1974,12 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     let _zone = larp_tracy::zone_fine!("list: dispatch");
     #[cfg(feature = "diagnostics")]
     {
-        *DISPATCH_X.lock().unwrap_or_else(|e| e.into_inner()).entry(flags).or_default() += 1;
+        let counts = &DISPATCH_X[recording_shard()];
+        if let Some(i) = DISPATCH_FLAGS.iter().position(|&common| common == flags) {
+            counts.common[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            *counts.other.lock().unwrap_or_else(|e| e.into_inner()).entry(flags).or_default() += 1;
+        }
     }
     state::dispatch_x(this, x, y, z, flags & USE_THREAD_DIMENSIONS != 0);
 }
@@ -2430,10 +2486,20 @@ extern "system" fn execute_indirect(
         return;
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if !seen.contains(&(signature as usize)) {
-        seen.push(signature as usize);
+    thread_local! {
+        static RECENT: [std::cell::Cell<Option<usize>>; 16] = const { [const { std::cell::Cell::new(None) }; 16] };
+    }
+    static SEEN: std::sync::Mutex<Option<crate::host::FastSet<usize>>> = std::sync::Mutex::new(None);
+    let key = signature as usize;
+    let first = RECENT.with(|recent| {
+        let index = (((key >> 4) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60) as usize;
+        let slot = &recent[index];
+        if slot.replace(Some(key)) == Some(key) {
+            return false;
+        }
+        SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(key)
+    });
+    if first {
         tracing::warn!(
             stride,
             ?args,

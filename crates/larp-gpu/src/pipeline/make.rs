@@ -652,6 +652,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
+        if p.shaders.iter().any(|shader| shader.cull) {
+            // The culling chain waits in full (`cullfirst`): a dropped link
+            // draws with another frame's counts.
+            wait_for(p, frame);
+        } else {
         match budgeted_wait(
             p.lasting(),
             p.base.is_some(),
@@ -684,6 +689,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                     }
                 }
             }
+        }
         }
     }
     p.made.get()?.as_ref()
@@ -2733,9 +2739,11 @@ mod tests {
         let shader = Arc::new(Shader {
             stage,
             hash: name.to_owned(),
+            cull: false,
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            renodx: None,
         });
         Arc::new(Pending::new(vec![shader], None))
     }
@@ -2763,9 +2771,11 @@ mod tests {
         Arc::new(Shader {
             stage,
             hash: name.to_owned(),
+            cull: false,
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            renodx: None,
         })
     }
 

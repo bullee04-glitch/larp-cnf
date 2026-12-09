@@ -46,6 +46,8 @@ use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
 
+pub(crate) mod placeline;
+
 /// What may be done with a pool's memory when the use nears the target
 /// (module comment), in the order it is done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,6 +254,13 @@ pub(crate) fn may_place(bytes: u64) -> bool {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
     }
     may
+}
+
+/// Room still under the placement line ([`may_place`]'s four fifths),
+/// counting what was allowed in since the last look: what the placement
+/// mover ([`placeline`]) may promote in one frame, on top of its own cap.
+pub(crate) fn placement_room() -> u64 {
+    figures().map_or(0, |f| (f.budget / 10 * 8).saturating_sub(f.used.saturating_add(PLACED_SINCE.load(Relaxed))))
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
