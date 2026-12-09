@@ -25,6 +25,25 @@ logging; this build's input path measured 0) and keeps this tree's tuned
 HDR look. Source only — build it yourself (see
 [CONTRIBUTING.md](CONTRIBUTING.md)); game files are not included.
 
+### Highlights
+
+- **RenoDX HDR tonemapping, ported in** — the title's ACES 3D LUT is backed
+  up and rebaked through RenoDRT (OkLab hue preservation), live from the F10
+  Picture rows `renodx` / `renodx_peak` / `renodx_paper_white` (`auto` follows
+  your display/HDR values). Needs an active HDR10 output; disabling RenoDX
+  or HDR restores the title's stock LUT. The reference setup runs it at peak
+  4000 / paper white 500 on a 455-nit 1440p HDR display.
+- **GTA V-style mouse & keyboard** — the Classic scheme mapped to GTA V PC
+  defaults (see the shipped `controls.ini` layout): WASD move, `Space`
+  sprint, `Shift` crouch, `Ctrl` reload, `R` jump/melee, `Q` cover, `F`
+  enter vehicle, `E` interact, `Tab` weapon wheel, `C` look behind, arrows
+  on the D-pad, mouse 1:1 look (sensitivity 0.45, ADS 1.0) with LMB
+  fire / RMB aim. Driving is on the keyboard (`Space` handbrake, `H`
+  headlights); flying is numpad-ready with the mouse kept as camera
+  (pitch `Num8`/`Num5`, roll `Num4`/`Num6`, yaw `Num7`/`Num9`, throttle
+  `W`/`S` + `NumAdd`/`NumSub`, fire `Space`/`Num0`, gear `G`). Esc releases
+  the mouse for the pause menu (arrows + Enter, Esc/click recaptures).
+
 ### What is added on top of upstream
 
 | Feature | Env switch (default) | What it does |
