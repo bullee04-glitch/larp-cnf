@@ -45,6 +45,21 @@ HDR look. Source only — build it yourself (see
   `W`/`S` + `NumAdd`/`NumSub`, fire `Space`/`Num0`, gear `G`). Esc releases
   the mouse for the pause menu (arrows + Enter, Esc/click recaptures).
 
+### Out of the box defaults (auto)
+
+A fresh profile needs no setup edits to match your display and devices:
+
+- **Resolution** — the title's own (from your display's mode list), no forced size
+- **Refresh rate** — not forced by the layer (the title's own cap; set the
+  F10 frame-rate cap or `LARP_FRAME_RATE` to your display's Hz for an explicit cap)
+- **HDR10** — auto: on where the display and Windows HDR allow it, SDR
+  fallback otherwise; peak follows the display's EDID, paper white 150 nits
+  (F10-adjustable). Set the `hdr` row off or `LARP_HDR=0` to disable.
+- **Input** — auto hybrid mouse+keyboard *and* controller together
+  (`LARP_CONTROLS` unset = Auto; `mnk`/`pad` force one only)
+- **Frame generation** — off (turn on in F10: 2x–4x needs DLSS/FSR upscaling)
+- **Upscaler** — DLSS where the card has it, else FSR
+
 ### What is added on top of upstream
 
 | Feature | Env switch (default) | What it does |

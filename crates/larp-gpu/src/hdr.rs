@@ -39,7 +39,8 @@ static PAPER_WHITE_OVERRIDE: AtomicU32 = AtomicU32::new(0);
 static MAX_NITS_ASKED: AtomicU32 = AtomicU32::new(0);
 
 /// The settings' `hdr` row: on, off, or `None` for the layer's default
-/// (the variable, else off). The swap chain's colour space is chosen once
+/// (auto: HDR10 where the display and Windows HDR allow it, unless the
+/// variable says off). The swap chain's colour space is chosen once
 /// ([`display_info`]), so it is for the next start.
 pub fn ask_hdr(on: Option<bool>) {
     HDR_ASKED.store(
@@ -100,24 +101,30 @@ fn env_max_nits(value: Option<&str>) -> Option<f32> {
 }
 
 /// Whether HDR10 output is on: what the settings ask (0 nothing, 1 off,
-/// 2 on), else the variable.
-fn hdr_wanted(asked: u8, env_on: bool) -> bool {
+/// 2 on), else the variable where one is set, else auto (on; the display
+/// query in [`display_info`] still falls back to SDR where the display or
+/// Windows HDR does not allow HDR10).
+fn hdr_wanted(asked: u8, env: Option<bool>) -> bool {
     match asked {
         1 => false,
         2 => true,
-        _ => env_on,
+        _ => env.unwrap_or(true),
     }
 }
 
-/// Whether HDR10 output was opted in, by `LARP_HDR=1` or the settings'
-/// `hdr` row.
+/// The HDR variable's word, where one is set (`LARP_HDR`, else the old
+/// `DARNER_HDR` name): `Some(true)` only for the value `1`.
+fn env_hdr() -> Option<bool> {
+    static ON: OnceLock<Option<bool>> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_HDR").ok().or_else(|| std::env::var("DARNER_HDR").ok()).map(|v| asked_on(&v))
+    })
+}
+
+/// Whether HDR10 output was opted into (or auto-enabled): by the settings'
+/// `hdr` row, else the variable where set, else auto.
 pub fn hdr_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    let env_on = *ON.get_or_init(|| {
-        std::env::var("LARP_HDR").is_ok_and(|v| asked_on(&v))
-            || std::env::var("DARNER_HDR").is_ok_and(|v| asked_on(&v))
-    });
-    hdr_wanted(HDR_ASKED.load(Ordering::Relaxed), env_on)
+    hdr_wanted(HDR_ASKED.load(Ordering::Relaxed), env_hdr())
 }
 
 /// Whether a `LARP_HDR` value asks for HDR10: `1`, the spaces around it
@@ -136,11 +143,12 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     #[test]
-    fn the_settings_row_has_the_last_word_on_hdr_and_nothing_asked_leaves_the_variable() {
-        assert!(!hdr_wanted(0, false), "off by default");
-        assert!(hdr_wanted(0, true));
-        assert!(!hdr_wanted(1, true));
-        assert!(hdr_wanted(2, false));
+    fn the_settings_row_has_the_last_word_on_hdr_and_nothing_asked_is_auto() {
+        assert!(hdr_wanted(0, None), "auto on by default");
+        assert!(hdr_wanted(0, Some(true)));
+        assert!(!hdr_wanted(0, Some(false)), "the variable saying off wins over auto");
+        assert!(!hdr_wanted(1, Some(true)));
+        assert!(hdr_wanted(2, Some(false)));
     }
 
     #[test]
@@ -150,14 +158,14 @@ mod tests {
         assert_eq!(nits_wanted(Some(203.0), Some(150.0)), Some(203.0));
         assert_eq!(nits_wanted(None, Some(150.0)), Some(150.0));
         assert_eq!(nits_wanted(None, None), None);
-        for (asked, env) in [(Some(true), false), (Some(false), true), (None, true), (None, false)] {
+        for (asked, env) in [(Some(true), Some(false)), (Some(false), Some(true)), (None, Some(true)), (None, Some(false))] {
             let code = match asked {
                 None => 0,
                 Some(false) => 1,
                 Some(true) => 2,
             };
-            let nits = nits_wanted(asked.map(|on| if on { 1.0 } else { 0.0 }), Some(if env { 1.0 } else { 0.0 }));
-            assert_eq!(hdr_wanted(code, env), nits == Some(1.0), "asked {asked:?}, variable {env}");
+            let nits = nits_wanted(asked.map(|on| if on { 1.0 } else { 0.0 }), env.map(|on| if on { 1.0 } else { 0.0 }));
+            assert_eq!(hdr_wanted(code, env), nits == Some(1.0), "asked {asked:?}, variable {env:?}");
         }
     }
 
@@ -289,7 +297,11 @@ pub fn display_info() -> Option<[f32; 3]> {
             return None;
         };
         tracing::info!(
-            asked_by = if HDR_ASKED.load(Ordering::Relaxed) == 2 { "the settings (the hdr row, or LARP_HDR through it)" } else { "the variable" },
+            asked_by = match (HDR_ASKED.load(Ordering::Relaxed), env_hdr()) {
+                (2, _) => "the settings (the hdr row, or LARP_HDR through it)",
+                (_, Some(_)) => "the variable",
+                _ => "auto (nothing asked)",
+            },
             color_space = d.ColorSpace.0,
             min_nits = d.MinLuminance,
             max_nits = d.MaxLuminance,

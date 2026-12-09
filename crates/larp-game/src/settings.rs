@@ -101,7 +101,7 @@ impl Target {
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
-            Target::HdrOutput => Some("off"),
+            Target::HdrOutput => Some("auto"),
             Target::HdrPaperWhite => Some("150 nits"),
             Target::HdrPeakNits => Some("the display's own"),
             Target::RenoDx => Some("off"),
@@ -898,7 +898,7 @@ mod picture_effect_tests {
         let hdr = option("hdr");
         assert_eq!((hdr.target, hdr.env), (Target::HdrOutput, Some("LARP_HDR")));
         assert!(matches!(hdr.when, When::Start(_)));
-        assert_eq!(hdr.target.layer_default(), Some("off"));
+        assert_eq!(hdr.target.layer_default(), Some("auto"));
         let white = option("hdr_paper_white");
         assert_eq!((white.target, white.env, white.when), (Target::HdrPaperWhite, Some("LARP_HDR_PAPER_WHITE"), When::Now));
         assert!(white.choices.iter().all(|c| (80.0..=500.0).contains(&c.value)));
