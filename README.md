@@ -12,6 +12,57 @@ files the user supplies. LarpCity is its own project: it is not CNF's original `
 copy of the game. It is not affiliated with or endorsed by the game's
 developer or publisher.
 
+---
+
+## This patchset — "CNF bundle" (branch `cnf-bundle`)
+
+This branch is a **tested source snapshot of upstream v1.3.1-rc.1 (`5d4fcd9`)
+plus a local patchset**, developed and driven daily on an **RTX 5070 /
+Ryzen 7 9800X3D / 32 GB** system at 2560×1440, HDR on. It ports the
+performance work from the Vodka fork **without** Vodka's PS HID input
+flapping (137 connect/disconnect cycles in ~3.5 min in side-by-side
+logging; this build's input path measured 0) and keeps this tree's tuned
+HDR look. Source only — build it yourself (see
+[CONTRIBUTING.md](CONTRIBUTING.md)); game files are not included.
+
+### What is added on top of upstream
+
+| Feature | Env switch (default) | What it does |
+|---|---|---|
+| **RenoDX HDR tonemapping** | F10 `renodx` / `renodx_peak` / `renodx_paper_white` | Ports RenoDRT into the title's 3D LUT (bake at `CS_BakeACES…`, live rebake at the HDR blit). Needs an active HDR10 output. |
+| **RT fast-trace** | `LARP_RT_FAST_TRACE` (on; `0`/`off` disables) | `PREFER_FAST_TRACE` (clearing `PREFER_FAST_BUILD`) for TLAS and non-updatable BLAS, consistently for sizing/builds/updates. Same hits, faster traversal. |
+| **Sendprep submission splitting** | `LARP_SEND_AS_PREPARED` (live; `report` measures only, `0`/`off` disables), `..._PARTS` (3) | Splits large immediate submissions at dependency-closed title-list boundaries (≤3 groups) so the GPU runs group 1 while the CPU prepares the rest; the submission lock is held across the sends and a sent-time recheck verifies the rest against what its group actually wrote. |
+| **Placeline shadow promotion** | `LARP_PLACE_MOVE` (on; `0`/`off` disables) | Read-only copies that fell back to system memory at creation are promoted back to card memory (≤64 MiB/frame, within placement room) once read by a shader in the last two frames — built first, swapped in the table; written copies are never promoted. |
+| **Cullfirst** | `LARP_CULL_FIRST` (on; `0`/`off` disables) | Pipelines in the culling chain (depth pyramid, cull-count resets, meshlet culls, visibility) are waited for in full and never skipped, so indirect draws never run with another frame's cull counts. |
+| **Lockfree recording** | — (always compiled) | DispatchMesh via the cached List7, a thread-local legacy-barrier buffer, object-uploads decoupled from the registry queue lock, TLS recents on warn paths, subrender sharding (64 striped maps + TLS caches), borrowed command signatures (no COM clone per indirect call), and a published Picks snapshot rebuilt only when a span's outer boundary changes. Diagnostics builds additionally shard the DispatchX/passes/SPLIT_BY counters. |
+| **DriverCache trimmer** | `LARP_DRIVER_CACHE_TRIM` (`1` = trim every 60 s ×5 looks; `report` = measure only; other = off) | Takes cold NVIDIA DXCache mappings out of the process working set piece by piece on a below-normal worker. |
+| **Input patches** | `LARP_PAUSE_RELEASE_MOUSE`, `LARP_GAMMA_WIGGLE` | Esc releases the mouse for the pause menu (keyboard-driven menus, Esc/click recaptures); a one-step background gamma wiggle at manager start, no menu opened. |
+
+### Measured results (same save start point, 2560×1440, DLSS Ultra Quality preset M = 1968×1104 render, FG 2x, Series S, free-play A/B)
+
+| Change | Measurement |
+|---|---|
+| RT fast-trace | World median presented FPS **32,6 → 34,9** vs the pre-patch binary, and **33,5 → 34,9** same-binary on/off (+4–7 %), pacing unchanged |
+| Sendprep (live) | All must-be-zero counters **0** for a full session (`order_violations`, `sent_with_unsent_dependency`, `unmatched`, `later_groups_waited_for_flights`); realized overlap **median 0,50 ms/frame, max 2,07 ms/frame** in splitting windows; plan cost ≤0,115 ms/frame |
+| Full bundle live run | World median 33,2 presented FPS (inside the 32,6–34,9 free-play variance of every baseline), p95 present interval unchanged at 33,4 ms, **no new crashes**, clean exit — the gains arrive as overlap/headroom and smoother preparation, not as a median jump |
+
+Test suites: `larp-gpu` **492 passed** (default features) / **497 passed**
+(`--features diagnostics`); the wider workspace is green except one
+pre-existing upstream `larp-shader` GPU test (`ray_valid` subnormal `tmin`)
+that fails on RTX 50-series hardware on the unpatched base tree as well.
+
+### Stability notes
+
+- Set the shader heap first (`larp.exe nv-profile --mb 2048` from an
+  administrator prompt, per upstream setup) — without it the game exits
+  with `0x887A0005` right after loading.
+- Every added feature is env-gated with an opt-out (table above); the
+  lockfree recording changes are unconditional but covered by the test
+  suites plus a 2,000-operation churn test for the Picks snapshot.
+- Known trade-off kept upstream-style: sendprep is live by default
+  (fail-open like Vodka); set `LARP_SEND_AS_PREPARED=report` to measure
+  the same cuts without splitting sends.
+
 > **Questions, Saves & Setup Help:** Use **[GitHub Discussions (Q&A)](https://github.com/larpcity/larp/discussions)** or join **[Fluxer](https://fluxer.gg/AIsq2bg7)** (keep **GitHub Issues** for bug reports with `zip-logs`).
 >
 > **Want to Help Review or Contribute?** Read **[CONTRIBUTING.md](CONTRIBUTING.md)** and check the **[Maintainer & Triage Call (#909)](https://github.com/larpcity/larp/discussions/909)**.
