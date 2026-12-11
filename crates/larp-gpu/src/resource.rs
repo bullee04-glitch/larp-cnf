@@ -1982,9 +1982,7 @@ pub(crate) fn census() -> Census {
         let twin = r
             .host
             .made
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
+            .get()
             .and_then(|(_, t)| t.as_ref().map(|t| t.colour.bytes + t.plane.as_ref().map_or(0, |p| p.bytes)));
         c.largest.push((
             bytes,
