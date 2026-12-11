@@ -975,9 +975,12 @@ fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
 
 /// Appends bottom-level entries and their optional holds. The table and offsets have one
 /// item per bottom level; the hold lists and ranges contain only present values.
+/// Buffers are deduplicated by `buffer_key` *before* cloning, so entries
+/// sharing one slab buffer cost one COM clone, not one per entry (VODKA).
 fn live_parts<'a, I, B, L, S, R>(
     items: I,
     count: usize,
+    buffer_key: impl Fn(&B) -> usize,
 ) -> (Vec<u64>, Vec<u32>, Vec<B>, Vec<L>, Vec<S>, Vec<R>)
 where
     I: IntoIterator<
@@ -1003,13 +1006,16 @@ where
     let mut leases = Vec::with_capacity(count);
     let mut spans = Vec::with_capacity(count);
     let mut ranges = Vec::with_capacity(count);
+    let mut seen_buffers: crate::host::FastSet<usize> = crate::host::FastSet::default();
     for (top, address, gpu, offset, buffer, lease, span, range) in items {
         if top {
             continue;
         }
         table.extend_from_slice(&[address, gpu]);
         offsets.push(offset);
-        buffers.push(buffer.clone());
+        if seen_buffers.insert(buffer_key(buffer)) {
+            buffers.push(buffer.clone());
+        }
         if let Some(lease) = lease {
             leases.push(lease.clone());
         }
@@ -1077,12 +1083,13 @@ fn live() -> Arc<Live> {
                     s.range.as_ref(),
                 )
             });
-        let (table, offsets, buffers, leases, spans, ranges) = live_parts(items, count);
+        let (table, offsets, buffers, leases, spans, ranges) =
+            live_parts(items, count, |r: &ID3D12Resource| r.as_raw() as usize);
         (at, table, offsets, buffers, leases, spans, ranges)
     };
-    // (in the order of the title addresses: the map's)
+    // (in the order of the title addresses: the map's; buffers already
+    // deduplicated by raw pointer in `live_parts`, before cloning)
     buffers.sort_unstable_by_key(|r| r.as_raw() as usize);
-    buffers.dedup_by_key(|r| r.as_raw() as usize);
     let live = Arc::new(Live {
         table,
         offsets,
@@ -5207,13 +5214,29 @@ mod live_parts_tests {
                 Some(&ranges[1]),
             ),
         ];
-        let (table, offsets, buffers, leases, spans, ranges) = live_parts(items, 3);
+        let (table, offsets, buffers, leases, spans, ranges) = live_parts(items, 3, |b: &u8| *b as usize);
         assert_eq!(table, [0x10, 0x110, 0x20, 0x220, 0x30, 0x330]);
         assert_eq!(offsets, [1, 2, 3]);
         assert_eq!(buffers, [2, 3, 4]);
         assert_eq!(leases, [10]);
         assert_eq!(spans, [20]);
         assert_eq!(ranges, [30, 40]);
+    }
+
+    #[test]
+    fn live_parts_dedups_buffers_by_key_keeping_entry_arrays_aligned() {
+        // Two bottom levels sharing one buffer: the buffer is held once, but
+        // table/offsets keep one entry per bottom level.
+        let shared = [7u8, 8];
+        let items: [(bool, u64, u64, u32, &u8, Option<&u8>, Option<&u8>, Option<&u8>); 3] = [
+            (false, 0x10, 0x110, 1, &shared[0], None, None, None),
+            (false, 0x20, 0x220, 2, &shared[0], None, None, None),
+            (false, 0x30, 0x330, 3, &shared[1], None, None, None),
+        ];
+        let (table, offsets, buffers, _, _, _) = live_parts(items, 3, |b: &u8| *b as usize);
+        assert_eq!(table, [0x10, 0x110, 0x20, 0x220, 0x30, 0x330]);
+        assert_eq!(offsets, [1, 2, 3]);
+        assert_eq!(buffers, [7, 8]);
     }
 
     #[test]
