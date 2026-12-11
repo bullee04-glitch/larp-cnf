@@ -34,6 +34,8 @@ mod hostmem;
 mod poolheap;
 mod ownedslab;
 pub mod heapfeed;
+mod latewarp;
+pub use latewarp::add_mouse_counts;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
 mod passes;
