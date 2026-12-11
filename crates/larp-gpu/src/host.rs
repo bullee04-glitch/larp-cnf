@@ -144,8 +144,6 @@ static RETIRED_QUEUED: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomi
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-
 /// Packed pre-[`STARTED`] registration and idle retire-gate state:
 /// - bits `0..40` (`& REG_TOKEN_MASK`): monotonic submit registration token issued atomically
 ///   with the active pre-[`STARTED`] submitter count increment on [`enter_submit_guard`] entry;
@@ -7933,11 +7931,6 @@ impl Host {
 
     /// The host device as `ID3D12Device10`, whose creation calls take a
     /// texture's first layout (`crate::resource` `host_texture`).
-    /// The graphics host queue (for `crate::latewarp`'s warp lists).
-    pub(crate) fn graphics_queue(&self) -> &ID3D12CommandQueue {
-        &self.queues[crate::queues::GRAPHICS]
-    }
-
     pub(crate) fn device10(&self) -> Option<&'static ID3D12Device10> {
         static DEVICE: OnceLock<Option<ID3D12Device10>> = OnceLock::new();
         DEVICE.get_or_init(|| self.device.cast().ok()).as_ref()

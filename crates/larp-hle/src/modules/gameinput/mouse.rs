@@ -2905,7 +2905,6 @@ pub fn handle_window_message(
                 // Relative motion
                 RAW_DX.fetch_add(dx, Ordering::Relaxed);
                 RAW_DY.fetch_add(dy, Ordering::Relaxed);
-                larp_gpu::add_mouse_counts(dx, dy);
                 if dx != 0 || dy != 0 {
                     crate::vehicle::note_mouse_motion();
                 }

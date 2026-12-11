@@ -10,7 +10,7 @@
 //! `crate::draw` before a draw into a single colour target with no
 //! depth, while frame generation is on ([`wanted`]): the target is one
 //! the title presents ([`SHOWN`]) and the draw is the title's interface
-//! composite ([`INTERFACE_COMPOSITE`]; `triangle`: one triangle, one
+//! composite ([`INTERFACE_COMPOSITES`]; `triangle`: one triangle, one
 //! instance). One copy a list ([`crate::host::HostList::hudless`]); a
 //! list that recorded one has it taken at its submission
 //! ([`submitted`], from `crate::host`), and the present of its target
@@ -62,7 +62,7 @@ pub(crate) fn wanted() -> bool {
             tracing::info!("hudless: LARP_FG_HUDLESS=0, interface capture off");
         }
     }
-    !OFF.load(Ordering::Relaxed) && (crate::dlssfg::generated_each() != 0 || crate::latewarp::enabled())
+    !OFF.load(Ordering::Relaxed) && crate::dlssfg::generated_each() != 0
 }
 
 /// The host textures of the last presents (their addresses): the textures
@@ -118,7 +118,7 @@ pub(crate) const CARD_COPY: &str =
 
 /// Before a draw of `pipeline` into `target` alone (no depth), with frame
 /// generation: if `target` is a texture the title presents and the draw is
-/// the title's interface composite ([`INTERFACE_COMPOSITE`]; `triangle`:
+/// the title's interface composite ([`INTERFACE_COMPOSITES`]; `triangle`:
 /// one triangle, one instance), the target as it is now, the frame
 /// without the interface, is copied into a texture of ours, recorded into
 /// `list` in front of the draw; the present after the list's submission
@@ -126,7 +126,7 @@ pub(crate) const CARD_COPY: &str =
 /// pipelines that draw into a presented texture are named in the log once
 /// each with their shader hashes: the interface is in the copy if one of
 /// them draws it before the composite, and the hashes say whether the
-/// composite's are [`INTERFACE_COMPOSITE`]'s.
+/// composite's are [`INTERFACE_COMPOSITES`]'s.
 pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostPipeline, triangle: bool) {
     let Some(texture) = crate::resource::host_resource(target) else { return };
     let shown = texture.as_raw() as usize;

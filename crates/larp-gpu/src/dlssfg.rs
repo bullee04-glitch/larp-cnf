@@ -797,8 +797,8 @@ pub(crate) struct Dispatched {
 
 /// Our copies of a frame's depth and motion vectors. Whoever names them in
 /// a list holds a share until the list has run.
-pub(crate) struct InputCopies {
-    pub(crate) depth: ID3D12Resource,
+struct InputCopies {
+    depth: ID3D12Resource,
     vectors: ID3D12Resource,
     /// Width, height and format of the title's two textures.
     made_for: [(u64, u32, i32); 2],
@@ -819,9 +819,6 @@ struct Inputs {
     vectors_jittered: bool,
     vectors_at_output: bool,
     camera: Option<Camera>,
-    /// Raw mouse counts accumulated when the camera was read (Frame Warp:
-    /// `crate::latewarp` predicts the newest camera from the counts since).
-    mouse_counts: (i64, i64),
 }
 
 static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
@@ -926,8 +923,7 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     // Streamline's frame generation (`crate::slfg`) tags the same copies.
-    // Frame Warp (`crate::latewarp`) needs the same inputs with FG off.
-    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) && !crate::latewarp::enabled() {
+    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
@@ -970,7 +966,6 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         vectors_jittered: d.vectors_jittered,
         vectors_at_output: d.vectors_at_output,
         camera: CAMERA_SOURCE.get().and_then(|read| read()),
-        mouse_counts: crate::latewarp::mouse_counts(),
     };
     // (The list the submission will name: with calls written down, not the
     // title's, `crate::list::thin`.)
@@ -1049,12 +1044,12 @@ fn single(m: &M4) -> [[f32; 4]; 4] {
 /// A camera as the feature wants it. Vectors are rows and a matrix stands
 /// to their right, as in the title: translation in the fourth row.
 #[derive(Clone, Copy)]
-pub(crate) struct View {
+struct View {
     /// Camera space to the world, and back.
-    pub(crate) to_world: M4,
-    pub(crate) from_world: M4,
+    to_world: M4,
+    from_world: M4,
     /// Camera space to clip space without jitter, and back.
-    pub(crate) to_clip: M4,
+    to_clip: M4,
     from_clip: M4,
     near: f32,
     far: f32,
@@ -2115,37 +2110,6 @@ pub(crate) fn present(
     let hudless = crate::hudless::presented(&shown.texture);
     let target = wanted();
     if target.1 == 0 && generated_each() == 0 {
-        // Frame generation is off. Reflex 2 Frame Warp (`crate::latewarp`),
-        // when asked for, warps this frame in place first; the plain present
-        // below then shows it as usual.
-        if crate::latewarp::enabled() {
-            static WARP_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            let inputs = held(&SUBMITTED).take();
-            if inputs.is_none() && !WARP_SAID.swap(true, Relaxed) {
-                tracing::info!("frame warp: no submitted DLSS inputs at present (dispatched not called or already taken)");
-            }
-            let view = inputs.as_ref().and_then(|i| {
-                let v = i.camera.as_ref().and_then(|camera| View::of(camera, i));
-                if v.is_none() && !WARP_SAID.load(Relaxed) {
-                    tracing::info!(camera = ?i.camera, "frame warp: no usable camera view from the dispatch");
-                }
-                v
-            });
-            if let (Some(inputs), Some(view)) = (inputs, view) {
-            crate::latewarp::try_warp(
-                host,
-                shown,
-                hudless.as_ref(),
-                &inputs.copies.depth,
-                inputs.depth_inverted,
-                &view,
-                inputs.mouse_counts,
-                inputs.copies.clone(),
-                size,
-                format,
-            );
-            }
-        }
         // Off, and nothing of ours is left.
         return false;
     }
