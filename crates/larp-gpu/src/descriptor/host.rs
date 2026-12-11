@@ -85,6 +85,12 @@ pub(crate) struct HostHeap {
     stripes: Stripes,
     made_locks: Box<[MadeStripe]>,
     made: Box<[std::sync::atomic::AtomicU64]>,
+    /// Lock-free mirror of fully-published slot keys (`generation << 32 | index`):
+    /// cleared under the stripe before a remaking and stored with `Release`
+    /// only after the slot's descriptor and `kept` state are committed, so a
+    /// draw can read it without the stripe and know the slot is wholly made.
+    /// From VODKA Phase 3.
+    made_ready: Box<[std::sync::atomic::AtomicU64]>,
     /// Per-slot null descriptor kind (protected by the same stripe)
     /// so repeated `By::Write` buffer views skip redundant `null_for` driver calls.
     null_kind: Box<[std::sync::atomic::AtomicU8]>,
@@ -540,6 +546,9 @@ impl HostHeap {
             made_locks: (0..stripes.len()).map(|_| MadeStripe(Mutex::new(()))).collect(),
             stripes,
             made: (0..count as usize)
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+            made_ready: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
             null_kind: (0..count as usize)
@@ -1694,6 +1703,23 @@ impl HostHeap {
             }
             return None;
         }
+        // Lock-free fast path for already-published draw slots: the slot is
+        // unchanged (`for_draw && !again`) and `made_ready` was published with
+        // Release after its descriptor was committed, so the making under the
+        // stripe would only return this same view.
+        #[cfg(not(feature = "diagnostics"))]
+        if for_draw && !again {
+            let [tag, i, generation] = super::read_record::<3>(handle);
+            if tag == VIEW_TAG {
+                let key = u64::from(generation) << 32 | u64::from(i);
+                if key != 0
+                    && self.made_ready[index as usize].load(std::sync::atomic::Ordering::Acquire) == key
+                    && let Some(view) = view_at(i, generation)
+                {
+                    return Some(view);
+                }
+            }
+        }
         let stripe = &self.made_locks[self.stripes.at(index)].0;
         #[cfg(not(feature = "diagnostics"))]
         let _made_guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
@@ -1805,6 +1831,7 @@ impl HostHeap {
                     }
                 }
                 self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
+                self.made_ready[index as usize].store(0, std::sync::atomic::Ordering::Release);
                 self.null_kind[index as usize].store(
                     if self.sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV },
                     std::sync::atomic::Ordering::Relaxed,
@@ -1847,6 +1874,7 @@ impl HostHeap {
                         // it ([`REMADE_AWAY`]).
                         if again && prev_made == key {
                             self.made[index as usize].store(REMADE_AWAY, std::sync::atomic::Ordering::Relaxed);
+                            self.made_ready[index as usize].store(0, std::sync::atomic::Ordering::Release);
                             #[cfg(feature = "diagnostics")]
                             super::RECORDS[super::REMADE_KEPT].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
@@ -1906,6 +1934,7 @@ impl HostHeap {
                 }
             }
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
+            self.made_ready[index as usize].store(0, std::sync::atomic::Ordering::Release);
             self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             let _making = for_draw.then(|| {
@@ -1987,6 +2016,12 @@ impl HostHeap {
             self.set_null_why(index, Some(crate::nullviews::last()).filter(|&w| w != crate::nullviews::NOT_FILLED).unwrap_or(0));
             if !skip_keep_none {
                 self.keep(index, kept.flatten());
+            }
+            // Publish for the lock-free draw fast path only now that the
+            // descriptor and `kept` are committed.
+            let published = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
+            if published != 0 && published != REMADE_AWAY {
+                self.made_ready[index as usize].store(published, std::sync::atomic::Ordering::Release);
             }
         }
         Some(view)
