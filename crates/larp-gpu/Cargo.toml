@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 blake3.workspace = true
+smallvec = "1.16"
 zlib-rs.workspace = true
 tracing.workspace = true
 larp-core.workspace = true
