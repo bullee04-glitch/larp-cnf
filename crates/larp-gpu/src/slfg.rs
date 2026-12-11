@@ -925,6 +925,15 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     }
 }
 
+/// Both `slDLSSGSetOptions` and `slDLSSGGetState` still succeed and populate
+/// state when returning `eWarnOutOfVRAM` (39) on tight-VRAM cards (e.g.
+/// 8 GB GPUs past ~7 GB used). Treating 39 as a failure froze the FG
+/// accounting and could kill working DLSS Frame Generation. From VODKA v0.5.4.
+#[inline]
+const fn dlssg_result_ok(result: i32) -> bool {
+    result == abi::RESULT_OK || result == abi::RESULT_WARN_OUT_OF_VRAM
+}
+
 fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
     let Some(set_options) = functions.dlssg_set_options else { return };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -939,7 +948,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         // SAFETY: a structure to fill, options informing the estimate.
         let code = functions.dlssg_get_state.map_or(-1, |get| unsafe { get(&viewport, &mut s, &options) });
         crate::mfg::try_unlock_loaded_providers();
-        let native_most = if code == 0 { s.num_frames_to_generate_max.clamp(1, 5) } else { 1 };
+        let native_most = if dlssg_result_ok(code) { s.num_frames_to_generate_max.clamp(1, 5) } else { 1 };
         state.native_most = native_most;
         state.most = crate::mfg::effective_max_generated(native_most).clamp(1, 5);
         tracing::info!(most = state.most, native_most, code, "Streamline: DLSS Frame Generation: most frames generated to each on this card");
@@ -970,7 +979,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     let was_on = state.on;
     let code = try_set(on, generated);
     tracing::info!(on, times = if on { generated + 1 } else { 1 }, code, result = abi::result_name(code), "Streamline: DLSS Frame Generation switched");
-    if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
+    if dlssg_result_ok(code) {
         if on && !was_on {
             crate::mfg::try_unlock_loaded_providers();
         }
@@ -1008,7 +1017,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
                 result = abi::result_name(code),
                 "Streamline: slDLSSGSetOptions stepped down generated frames"
             );
-            if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
+            if dlssg_result_ok(code) {
                 state.on = true;
                 state.generated = fallback;
                 state.most = state.most.min(fallback);
@@ -1039,8 +1048,20 @@ pub(crate) fn after_present() {
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     // SAFETY: a structure to fill, no options.
     let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
-    if code != 0 {
+    if !dlssg_result_ok(code) {
         return;
+    }
+    if code == abi::RESULT_WARN_OUT_OF_VRAM {
+        // The state is populated despite the warning (tight-VRAM cards past
+        // ~7 GB used): keep FG accounting instead of freezing it.
+        static WARNED_VRAM: AtomicBool = AtomicBool::new(false);
+        if !WARNED_VRAM.swap(true, Relaxed) {
+            tracing::info!(
+                estimated_vram_mb = state.estimated_vram_usage_in_bytes >> 20,
+                presented = state.num_frames_actually_presented,
+                "Streamline: slDLSSGGetState returned eWarnOutOfVRAM (39); keeping DLSS-G state"
+            );
+        }
     }
     FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
     SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
@@ -1126,6 +1147,15 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dlssg_result_accepts_ok_and_out_of_vram_warning() {
+        assert!(dlssg_result_ok(abi::RESULT_OK));
+        assert!(dlssg_result_ok(abi::RESULT_WARN_OUT_OF_VRAM));
+        assert!(!dlssg_result_ok(24)); // eErrorExceptionHandler
+        assert!(!dlssg_result_ok(1));
+        assert!(!dlssg_result_ok(-1));
+    }
 
     #[test]
     fn backend_variable_asks_streamline_only_by_its_names() {
