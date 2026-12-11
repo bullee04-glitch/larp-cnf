@@ -117,6 +117,9 @@ enum Held {
 /// it and freed with this lock and [`RELEASING`] held ([`release`]): who
 /// reads a queue through it holds one of the two.
 static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+/// Lock-free mirror of `WAITING.len()` so `release_held` skips the mutex
+/// completely when no queue is waiting. From VODKA Phase 4.
+static WAITING_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// One pass of [`release_held`] at a time. A queue's own submissions keep
 /// their order without it: a pass holds the queue's `held` lock from
@@ -364,6 +367,7 @@ fn submit_cut(this: This, lists: &[This]) {
         let mut waiting = lock(&WAITING);
         if !waiting.contains(&(this as usize)) {
             waiting.push(this as usize);
+            WAITING_LEN.store(waiting.len(), Ordering::Release);
         }
     }
     // What ran may be what another queue waits for, and what was just
@@ -524,7 +528,9 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                 moved = true;
             }
             if held.is_empty() {
-                lock(&WAITING).retain(|&w| w != q);
+                let mut waiting = lock(&WAITING);
+                waiting.retain(|&w| w != q);
+                WAITING_LEN.store(waiting.len(), Ordering::Release);
             }
         }
         if !moved {
@@ -541,6 +547,9 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
 /// one. `by` says who calls, for the count of waits to take
 /// [`RELEASING`].
 pub(crate) fn release_held(all: bool, by: Releaser) {
+    if WAITING_LEN.load(Ordering::Acquire) == 0 {
+        return;
+    }
     if lock(&WAITING).is_empty() {
         return;
     }
@@ -578,6 +587,9 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
 /// under a single `RELEASING` guard so a ready producer is always submitted
 /// before any consumer is forced past an unmet wait.
 fn release_held_at_present(late: bool) {
+    if WAITING_LEN.load(Ordering::Acquire) == 0 {
+        return;
+    }
     if lock(&WAITING).is_empty() {
         return;
     }
@@ -753,6 +765,7 @@ extern "system" fn release(this: This) -> u32 {
         held_releasing = true;
         let mut waiting = lock(&WAITING);
         waiting.retain(|&q| q != this as usize);
+        WAITING_LEN.store(waiting.len(), Ordering::Release);
         (one, waiting)
     });
     // Hand off any speculative rescan that saw `RELEASING` busy while this
@@ -1026,6 +1039,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
                 let mut waiting = lock(&WAITING);
                 if !waiting.contains(&(this as usize)) {
                     waiting.push(this as usize);
+                    WAITING_LEN.store(waiting.len(), Ordering::Release);
                 }
             }
             // The fence may have got there meanwhile.
