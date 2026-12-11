@@ -11500,6 +11500,13 @@ impl Host {
         // ahead of this submission's lists, then the slots the events wrote.
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
         self.texture_send(this_submission, prelude_sends.as_mut());
+        // Flush here too (VODKA flushes at several submit points): the mip
+        // uploads' `sent` notifications and the texture uploads execute
+        // before the small sends record their copies, narrowing the window
+        // in which later recording reads state the sends were to establish.
+        if let Some(prelude) = &mut prelude_sends {
+            self.flush_prelude_sends(prelude);
+        }
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame.
