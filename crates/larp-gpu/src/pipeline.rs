@@ -995,6 +995,13 @@ pub fn stacks_at_stall(dump: fn()) {
 
 pub use make::configure_graphics_pipeline_residency;
 
+/// How many of `max_threads` offline compile threads may compile at once
+/// with the host's commit headroom now (`make::effective_compile_slots`):
+/// throttled when Windows commit headroom is low, as a run's bulk compile.
+pub fn compile_slots(max_threads: usize) -> usize {
+    make::effective_compile_slots(max_threads, make::avail_memory_headroom().map(|(commit, _)| commit))
+}
+
 /// Keeps compiled host pipelines, and the list of the pipelines the title
 /// creates, in `dir` (a folder of the cache) across runs.
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {

@@ -2629,21 +2629,43 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
     Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
 }
 
-/// Keep the traversal preference consistent between sizing, builds and updates: a top
-/// level, and a bottom level that does not allow updates, prefers fast traversal (and
-/// not fast build, whose structures trace slower); every other build keeps the title's
-/// flags. `LARP_RT_FAST_TRACE=0`/`off` turns it off (the title's flags unchanged).
-fn fast_trace_flags(top: bool, flags: u32) -> u32 {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let enabled = *ENABLED.get_or_init(|| {
-        !std::env::var("LARP_RT_FAST_TRACE").is_ok_and(|v| matches!(v.trim(), "0" | "off"))
-    });
-    fast_trace_apply(enabled, top, flags)
+/// How far `PREFER_FAST_TRACE` promotion reaches (`LARP_RT_FAST_TRACE`):
+/// forcing it on static bottom levels was measured to leak ray-traced
+/// sunlight indoors (worse bottom-level traversal quality), so the default
+/// promotes top levels only; `all`/`blas` restores the earlier behaviour
+/// (top levels plus bottom levels that do not allow updates), `0`/`off`
+/// turns promotion off entirely. Ported from VODKA v0.5.x.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FastTraceMode {
+    Off,
+    TlasOnly,
+    All,
 }
 
-fn fast_trace_apply(enabled: bool, top: bool, flags: u32) -> u32 {
+fn fast_trace_mode() -> FastTraceMode {
+    static MODE: std::sync::OnceLock<FastTraceMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LARP_RT_FAST_TRACE").ok().as_deref().map(str::trim) {
+        Some("0" | "off") => FastTraceMode::Off,
+        Some("all" | "blas") => FastTraceMode::All,
+        _ => FastTraceMode::TlasOnly,
+    })
+}
+
+/// Keep the traversal preference consistent between sizing, builds and updates:
+/// a promoted structure prefers fast traversal (and not fast build, whose
+/// structures trace slower); every other build keeps the title's flags.
+fn fast_trace_flags(top: bool, flags: u32) -> u32 {
+    fast_trace_apply(fast_trace_mode(), top, flags)
+}
+
+fn fast_trace_apply(mode: FastTraceMode, top: bool, flags: u32) -> u32 {
     let allow_update = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
-    if enabled && (top || flags & allow_update == 0) {
+    let promote = match mode {
+        FastTraceMode::Off => false,
+        FastTraceMode::TlasOnly => top,
+        FastTraceMode::All => top || flags & allow_update == 0,
+    };
+    if promote {
         let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
         let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
         (flags & !fast_build) | fast_trace
@@ -5267,18 +5289,34 @@ mod fast_trace_tests {
     const FAST_TRACE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
 
     #[test]
-    fn fast_trace_applies_to_top_levels_and_static_bottom_levels_only() {
-        // A top level prefers fast traversal even when it allows updates, and
-        // keeps its other flags (updates, compaction) while dropping fast build.
+    fn fast_trace_default_promotes_top_levels_only() {
+        // Default (TlasOnly): a top level prefers fast traversal even when it
+        // allows updates, and keeps its other flags (updates, compaction)
+        // while dropping fast build. Bottom levels keep the title's flags:
+        // forcing PREFER_FAST_TRACE on static BLASes leaked sunlight indoors.
         let top = ALLOW_UPDATE | FAST_BUILD | ALLOW_COMPACTION;
-        assert_eq!(fast_trace_apply(true, true, top), ALLOW_UPDATE | FAST_TRACE | ALLOW_COMPACTION);
-        // A bottom level that does not allow updates is static: same preference.
-        assert_eq!(fast_trace_apply(true, false, FAST_BUILD), FAST_TRACE);
-        // A bottom level that allows updates keeps the title's flags untouched.
+        assert_eq!(fast_trace_apply(FastTraceMode::TlasOnly, true, top), ALLOW_UPDATE | FAST_TRACE | ALLOW_COMPACTION);
+        assert_eq!(fast_trace_apply(FastTraceMode::TlasOnly, false, FAST_BUILD), FAST_BUILD);
         let updatable = ALLOW_UPDATE | FAST_BUILD;
-        assert_eq!(fast_trace_apply(true, false, updatable), updatable);
-        // Disabled (LARP_RT_FAST_TRACE=0/off): nothing changes anywhere.
-        assert_eq!(fast_trace_apply(false, true, top), top);
-        assert_eq!(fast_trace_apply(false, false, FAST_BUILD), FAST_BUILD);
+        assert_eq!(fast_trace_apply(FastTraceMode::TlasOnly, false, updatable), updatable);
+    }
+
+    #[test]
+    fn fast_trace_all_mode_also_promotes_static_bottom_levels() {
+        // LARP_RT_FAST_TRACE=all/blas: the earlier behaviour as an opt-in —
+        // a bottom level that does not allow updates is static and promoted,
+        // an updatable one keeps the title's flags untouched.
+        assert_eq!(fast_trace_apply(FastTraceMode::All, false, FAST_BUILD), FAST_TRACE);
+        let updatable = ALLOW_UPDATE | FAST_BUILD;
+        assert_eq!(fast_trace_apply(FastTraceMode::All, false, updatable), updatable);
+        let top = ALLOW_UPDATE | FAST_BUILD | ALLOW_COMPACTION;
+        assert_eq!(fast_trace_apply(FastTraceMode::All, true, top), ALLOW_UPDATE | FAST_TRACE | ALLOW_COMPACTION);
+    }
+
+    #[test]
+    fn fast_trace_off_mode_changes_nothing() {
+        let top = ALLOW_UPDATE | FAST_BUILD | ALLOW_COMPACTION;
+        assert_eq!(fast_trace_apply(FastTraceMode::Off, true, top), top);
+        assert_eq!(fast_trace_apply(FastTraceMode::Off, false, FAST_BUILD), FAST_BUILD);
     }
 }

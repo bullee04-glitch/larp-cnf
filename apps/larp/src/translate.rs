@@ -199,8 +199,9 @@ pub fn run(
     if pipelines {
         Host::new().map_err(anyhow::Error::msg)?;
     }
-    let threads =
-        jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+    let threads = larp_gpu::pipeline::compile_slots(
+        jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get())),
+    );
     let seen = Mutex::new(HashSet::new());
     let total = Mutex::new(Tally::default());
     for root in &paths {
