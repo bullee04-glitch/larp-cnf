@@ -1345,6 +1345,14 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     }
 }
 
+/// The whole record at `handle` as four `u64` words, coherently read
+/// ([`read_record`]): a cache key for the record's identity.
+#[inline]
+pub(crate) fn record_words(handle: u64) -> [u64; 4] {
+    // SAFETY: Both arrays have the same size and every bit pattern is valid.
+    unsafe { std::mem::transmute(read_record::<8>(handle)) }
+}
+
 /// The first `N` words at `handle`: at a 16-byte boundary (a slot of the
 /// title's heaps) by 16-byte loads, each one access.
 fn read_words<const N: usize>(handle: u64) -> [u32; N] {
