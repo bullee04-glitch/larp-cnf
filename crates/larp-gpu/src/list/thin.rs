@@ -74,11 +74,11 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| {
         let asked = std::env::var("LARP_DEFER_LISTS").ok().map(|v| v.trim().to_ascii_lowercase());
         let auto = asked.as_deref() == Some("auto");
-        // Default ON in VODKA (benchmarked +6.8% city FPS, 100% GPU util); opt out via `LARP_DEFER_LISTS=0`/`off`.
-        let enabled = match asked.as_deref() {
-            Some("0" | "off" | "false" | "no") => false,
-            _ => true,
-        };
+        // VODKA defaults this on; on our rc1 base the port lost fidelity in
+        // live testing (2026-12-11), so here it is opt-in (`1`/`auto`) until
+        // the replay divergences from rc1's list methods are diagnosed.
+        // `0`/`off`/`false`/`no` and unset all leave lists inline.
+        let enabled = matches!(asked.as_deref(), Some("1" | "auto"));
         if !enabled {
             return false;
         }
