@@ -33,6 +33,12 @@ HDR look. Source only — build it yourself (see
   your display/HDR values). Needs an active HDR10 output; disabling RenoDX
   or HDR restores the title's stock LUT. The reference setup runs it at peak
   4000 / paper white 500 on a 455-nit 1440p HDR display.
+- **DLSS Ray Reconstruction (`LARP_RR=1`)** — NGX feature 13 replaces Super
+  Resolution with the denoiser (ported from Vodka): this build's G-buffer pass
+  (`pass:29/28/28/28/34/28`) is matched by signature, converted to guides and
+  denoised, which removes the noisy ray-traced shadows/reflections. Needs
+  `nvngx_dlssd.dll` beside `larp.exe` (not shipped); any frame without guides
+  falls back to DLSS SR on the same list.
 - **GTA V-style mouse & keyboard** — the Classic scheme mapped to GTA V PC
   defaults (the reference layout ships as
   [`docs/controls-cnf.example.ini`](docs/controls-cnf.example.ini)): WASD move, `Space`
