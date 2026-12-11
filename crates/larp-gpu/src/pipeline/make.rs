@@ -1603,10 +1603,12 @@ pub fn wait_until_all_made() {
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
+    sync_driver_compiler_priority(true);
     while WAITING.load(Ordering::Relaxed) > 0 {
         std::thread::sleep(Duration::from_millis(50));
     }
     AT_PHASES.store(false, Ordering::Relaxed);
+    sync_driver_compiler_priority(false);
     PHASES_DONE.store(true, Ordering::Relaxed);
     tracing::info!(
         queued_at_its_start = waiting,
@@ -1633,6 +1635,18 @@ fn finished() {
     }
 }
 
+/// `LARP_HIDE_PIPELINE_BANNER`: hides the top-of-screen "Compiling pipelines"
+/// progress banner while keeping startup holding and background compilation
+/// intact. From VODKA.
+fn hide_pipeline_banner() -> bool {
+    static HIDE: OnceLock<bool> = OnceLock::new();
+    *HIDE.get_or_init(|| {
+        std::env::var("LARP_HIDE_PIPELINE_BANNER").ok().is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        })
+    })
+}
+
 /// Starts the thread that shows the queue's progress across the top of
 /// the picture while pipelines are being made, a bar and "made / of" for
 /// the batch since the queue was last empty (while the title is held, and
@@ -1641,7 +1655,8 @@ fn progress() {
     /// A batch smaller than this after the hold is not shown: a handful
     /// made in play would flash the bar.
     const SHOWN_FROM: u64 = 10;
-    let spawned = std::thread::Builder::new().name("larp-pipelines-progress".into()).spawn(|| {
+    let hide_banner = hide_pipeline_banner();
+    let spawned = std::thread::Builder::new().name("larp-pipelines-progress".into()).spawn(move || {
         // What was finished when the batch began, and since when the queue is empty.
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
         let mut batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
@@ -1681,6 +1696,7 @@ fn progress() {
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
                     note_hold_ended();
                     HOLD.store(false, Ordering::Relaxed);
+                    sync_driver_compiler_priority(false);
                     let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
                     // The `_s` times are thread-seconds summed over every
                     // thread since the start, as in the "host pipelines: all
@@ -1726,7 +1742,7 @@ fn progress() {
             } else {
                 empty_since = None;
             }
-            if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
+            if !hide_banner && (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
                 shown = Some((made, of, loading_cache));
                 crate::overlay::show_at_top(progress_panel(made, of, loading_cache));
             }
@@ -2182,6 +2198,243 @@ fn wait_for_commit_headroom(worker: usize) {
     THROTTLED.store(false, Ordering::Relaxed);
 }
 
+/// Opts a pipeline compile worker out of Windows 11 EcoQoS thread power
+/// throttling so unfocused/Alt-Tabbed pipeline builds keep full CPU clocks.
+/// From VODKA.
+fn disable_worker_power_throttling() {
+    // SAFETY: plain call on our own thread; `state` outlives the call.
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE,
+            ThreadPowerThrottling,
+        };
+        let state = THREAD_POWER_THROTTLING_STATE {
+            Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: 0,
+        };
+        let _ = SetThreadInformation(
+            GetCurrentThread(),
+            ThreadPowerThrottling,
+            (&raw const state).cast(),
+            size_of_val(&state) as u32,
+        );
+    }
+}
+
+/// When `LARP_THROTTLE_NV_COMPILER=1`, sets the D3D12/NVIDIA driver shader
+/// compiler pool threads to normal priority during bulk compilation and to
+/// below-normal (or `LARP_NV_COMPILER_PRIO`, clamped -15..0) in gameplay, so
+/// background driver compiles never preempt title render/audio threads.
+/// Opt-in from VODKA (Wave 8); off by default.
+fn sync_driver_compiler_priority(bulk: bool) {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| {
+        std::env::var("LARP_THROTTLE_NV_COMPILER")
+            .is_ok_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("on"))
+    }) {
+        return;
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        use std::collections::HashMap;
+        use std::ffi::c_void;
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, LocalFree};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First,
+            Thread32Next,
+        };
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
+        use windows_sys::Win32::System::ProcessStatus::{K32GetModuleInformation, MODULEINFO};
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, GetCurrentProcessId, OpenThread, SetThreadPriority,
+            THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+            THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_LIMITED_INFORMATION,
+        };
+
+        #[link(name = "ntdll", kind = "raw-dylib")]
+        unsafe extern "system" {
+            fn NtQueryInformationThread(
+                thread: *mut c_void,
+                class: u32,
+                info: *mut c_void,
+                len: u32,
+                ret_len: *mut u32,
+            ) -> i32;
+        }
+
+        #[link(name = "kernelbase", kind = "raw-dylib")]
+        unsafe extern "system" {
+            fn GetThreadDescription(thread: *mut c_void, description: *mut *mut u16) -> i32;
+        }
+
+        // Throttle periodic sweeps to at most once every 5s when the state didn't change.
+        static LAST_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+        static LAST_SWEEP_MS: AtomicU64 = AtomicU64::new(0);
+        static LAST_CHANGED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static START: OnceLock<Instant> = OnceLock::new();
+        let now_ms = START.get_or_init(Instant::now).elapsed().as_millis() as u64;
+        let want_state = u8::from(bulk);
+        let prev_state = LAST_STATE.load(Ordering::Relaxed);
+        let prev_ms = LAST_SWEEP_MS.load(Ordering::Relaxed);
+        if prev_state == want_state && now_ms.saturating_sub(prev_ms) < 5_000 {
+            return;
+        }
+        LAST_SWEEP_MS.store(now_ms, Ordering::Relaxed);
+        LAST_STATE.store(want_state, Ordering::Relaxed);
+
+        let module_range = |name: &std::ffi::CStr| -> Option<(usize, usize)> {
+            // SAFETY: querying module bounds in our own process.
+            unsafe {
+                let h = GetModuleHandleA(name.as_ptr().cast());
+                if h.is_null() {
+                    return None;
+                }
+                let mut mi: MODULEINFO = std::mem::zeroed();
+                if K32GetModuleInformation(
+                    GetCurrentProcess(),
+                    h,
+                    &mut mi,
+                    size_of::<MODULEINFO>() as u32,
+                ) == 0
+                {
+                    return None;
+                }
+                let base = mi.lpBaseOfDll as usize;
+                Some((base, base.saturating_add(mi.SizeOfImage as usize)))
+            }
+        };
+
+        let nvcomp = module_range(c"nvgpucomp64.dll");
+        let nvwgf = module_range(c"nvwgf2umx.dll");
+
+        // Enumerate all threads belonging to our own process via ToolHelp32.
+        let me = unsafe { GetCurrentProcessId() };
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return;
+        }
+        let mut tids: Vec<u32> = Vec::with_capacity(128);
+        let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+        entry.dwSize = size_of::<THREADENTRY32>() as u32;
+        if unsafe { Thread32First(snap, &mut entry) } != 0 {
+            loop {
+                if entry.th32OwnerProcessID == me && entry.th32ThreadID != 0 {
+                    tids.push(entry.th32ThreadID);
+                }
+                entry.dwSize = size_of::<THREADENTRY32>() as u32;
+                if unsafe { Thread32Next(snap, &mut entry) } == 0 {
+                    break;
+                }
+            }
+        }
+        unsafe { CloseHandle(snap) };
+
+        // UTF-16 prefix for "D3D Background Thread" (D3D12Core.dll background shader compiler pool).
+        const D3D_BG_PREFIX: &[u16] = &[
+            b'D' as u16, b'3' as u16, b'D' as u16, b' ' as u16,
+            b'B' as u16, b'a' as u16, b'c' as u16, b'k' as u16,
+            b'g' as u16, b'r' as u16, b'o' as u16, b'u' as u16,
+            b'n' as u16, b'd' as u16, b' ' as u16, b'T' as u16,
+            b'h' as u16, b'r' as u16, b'e' as u16, b'a' as u16,
+            b'd' as u16,
+        ];
+
+        // Inspect thread descriptions ("D3D Background Thread *") and Win32 start addresses.
+        const THREAD_QUERY_SET_WIN32_START_ADDRESS: u32 = 9;
+        let mut direct_targets: Vec<u32> = Vec::new();
+        let mut d3d_bg_count = 0usize;
+        let mut nvwgf_by_start: HashMap<usize, Vec<u32>> = HashMap::new();
+        for tid in tids {
+            // SAFETY: querying description and start address of a thread in our own process.
+            let h = unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, tid) };
+            if h.is_null() {
+                continue;
+            }
+            let mut desc_ptr: *mut u16 = std::ptr::null_mut();
+            let mut matched_desc = false;
+            if unsafe { GetThreadDescription(h, &mut desc_ptr) } >= 0 && !desc_ptr.is_null() {
+                // SAFETY: GetThreadDescription returns a NUL-terminated UTF-16 string.
+                unsafe {
+                    let mut len = 0usize;
+                    while len < D3D_BG_PREFIX.len() && *desc_ptr.add(len) != 0 {
+                        len += 1;
+                    }
+                    if len == D3D_BG_PREFIX.len()
+                        && std::slice::from_raw_parts(desc_ptr, len) == D3D_BG_PREFIX
+                    {
+                        matched_desc = true;
+                    }
+                    LocalFree(desc_ptr.cast());
+                }
+            }
+            if matched_desc {
+                unsafe { CloseHandle(h) };
+                direct_targets.push(tid);
+                d3d_bg_count += 1;
+                continue;
+            }
+            let mut start_addr = 0usize;
+            let st = unsafe {
+                NtQueryInformationThread(
+                    h,
+                    THREAD_QUERY_SET_WIN32_START_ADDRESS,
+                    (&raw mut start_addr).cast(),
+                    size_of::<usize>() as u32,
+                    std::ptr::null_mut(),
+                )
+            };
+            unsafe { CloseHandle(h) };
+            if st < 0 || start_addr == 0 {
+                continue;
+            }
+            if nvcomp.is_some_and(|(lo, hi)| start_addr >= lo && start_addr < hi) {
+                direct_targets.push(tid);
+            } else if nvwgf.is_some_and(|(lo, hi)| start_addr >= lo && start_addr < hi) {
+                nvwgf_by_start.entry(start_addr).or_default().push(tid);
+            }
+        }
+        for (_addr, group) in nvwgf_by_start {
+            if group.len() >= 3 {
+                direct_targets.extend(group);
+            }
+        }
+        if direct_targets.is_empty() {
+            return;
+        }
+        static IN_WORLD_PRIO: OnceLock<i32> = OnceLock::new();
+        let in_world_prio = *IN_WORLD_PRIO.get_or_init(|| {
+            std::env::var("LARP_NV_COMPILER_PRIO")
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+                .map(|p| p.clamp(-15, 0))
+                .unwrap_or(THREAD_PRIORITY_BELOW_NORMAL)
+        });
+        let target_prio = if bulk { THREAD_PRIORITY_NORMAL } else { in_world_prio };
+        let mut changed = 0usize;
+        for tid in direct_targets {
+            let h = unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, tid) };
+            if !h.is_null() {
+                if unsafe { SetThreadPriority(h, target_prio) } != 0 {
+                    changed += 1;
+                }
+                unsafe { CloseHandle(h) };
+            }
+        }
+        let prev_changed = LAST_CHANGED.swap(changed, Ordering::Relaxed);
+        if changed > 0 && (prev_state != want_state || prev_changed != changed) {
+            tracing::info!(
+                threads = changed,
+                d3d_bg = d3d_bg_count,
+                bulk,
+                priority = target_prio,
+                "D3D12/NVIDIA driver shader compiler pool priority adjusted"
+            );
+        }
+    }
+}
+
 /// The pipeline workers' stack size, if not the default (2 MiB).
 ///
 /// The host driver compiles on these threads: under Wine, vkd3d-proton's
@@ -2211,6 +2464,7 @@ fn workers() -> bool {
                 builder = builder.stack_size(stack);
             }
             let spawned = builder.spawn(move || {
+                    disable_worker_power_throttling();
                     register_worker(i);
                     // Its lock and mark ([`PRIORITY_LOCKS`], [`BOOSTED`]); a
                     // worker past them has its own, which no waiter raises by.
@@ -2228,6 +2482,8 @@ fn workers() -> bool {
                         }
                         if bulk_building() {
                             wait_for_commit_headroom(i);
+                        } else {
+                            sync_driver_compiler_priority(false);
                         }
                         let asked = Instant::now();
                         let p = next(i);
