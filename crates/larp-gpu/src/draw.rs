@@ -2964,13 +2964,8 @@ impl State {
         self.targets.clear();
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
-        let collect_rr = crate::rr::gbuffer::active();
-        let mut gb_slots = if collect_rr { Vec::with_capacity(self.target_views.len()) } else { Vec::new() };
         for record in &self.target_views {
             let Some(texture) = crate::resource::host_resource(record.resource) else {
-                if collect_rr {
-                    gb_slots.push((0, 0));
-                }
                 // A typed null view (or a target without a host copy) still
                 // takes its slot: left out, the next live target would move
                 // into it and the pixel shader's outputs reach the wrong
@@ -2985,10 +2980,6 @@ impl State {
                 }
                 continue;
             };
-            if collect_rr {
-                let fmt = record.desc().map_or(0, |d| d.Format.0 as u32);
-                gb_slots.push((record.resource as usize, fmt));
-            }
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
@@ -2996,19 +2987,14 @@ impl State {
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
-        let mut gb_depth_fmt = 0u32;
         let dsv = self.depth_view.and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
-            gb_depth_fmt = record.depth_desc().as_ref().map_or(0, |d| d.Format.0 as u32);
             self.depth_state = depth_state(texture, record.depth_desc().as_ref());
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
             Some(host.dsv(texture, record.depth_desc().as_ref()))
         });
-        if collect_rr {
-            crate::rr::gbuffer::bound(&gb_slots, self.depth, gb_depth_fmt);
-        }
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
         // SAFETY: an open list; the views were just made.
         unsafe {
@@ -3208,23 +3194,6 @@ impl State {
         // SAFETY: live D3D12 resource.
         let desc = unsafe { host_res.GetDesc() };
         Some((resource, host_res.clone(), desc))
-    }
-
-    fn observe_rr_dispatch(&self, p: &HostPipeline) {
-        if !crate::rr::ready() {
-            return;
-        }
-        if p.stages.iter().any(|s| s.shader.hash == "71883e40620a567a") {
-            let words = self.probe_view_words(true, 1, 152, 0, 120);
-            if !words.is_empty() {
-                crate::rr::note_view(&words);
-            }
-        }
-        if p.stages.iter().any(|s| s.shader.hash == "63381c3250b287fa")
-            && let Some((resource, _, _)) = self.resolve_table_resource(true, 1, 56)
-        {
-            crate::rr::note_hit_distance(resource);
-        }
     }
 
     fn renodx_dispatch(
@@ -4653,7 +4622,6 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        self.observe_rr_dispatch(p);
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
         #[cfg(feature = "diagnostics")]
@@ -7412,9 +7380,6 @@ impl State {
         if !ran {
             why("prepare failed");
             return false;
-        }
-        if kind == DISPATCH {
-            self.observe_rr_dispatch(p);
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
