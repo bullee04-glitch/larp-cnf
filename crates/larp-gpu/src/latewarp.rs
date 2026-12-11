@@ -17,7 +17,7 @@
 //! the newest camera. No delta or no fit yet: the frame is presented as is.
 
 use std::ffi::c_void;
-use std::sync::atomic::Ordering::*;
+use std::sync::atomic::{AtomicBool, Ordering::*};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -134,6 +134,7 @@ struct State {
     held: Option<Arc<crate::dlssfg::InputCopies>>,
     failed: bool,
     said: bool,
+    fit_said: bool,
 }
 
 // SAFETY: every NGX/D3D12 call goes under `crate::dlss::lock()` and this
@@ -171,6 +172,7 @@ impl State {
             held: None,
             failed: false,
             said: false,
+            fit_said: false,
         }
     }
 
@@ -373,6 +375,10 @@ pub(crate) fn try_warp(
         return false;
     }
     let Some(hudless) = hudless else {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!("frame warp: no hudless copy for this frame; skipping (hudless capture wanted but nothing submitted?)");
+        }
         SKIPPED.fetch_add(1, Relaxed);
         return false;
     };
@@ -389,20 +395,64 @@ pub(crate) fn try_warp(
         if dx != 0 || dy != 0 {
             let rel = mul(&to_world, &inverse_rigid(&prev_world));
             let (yaw, pitch) = yaw_pitch(&rel);
-            if dx != 0 && yaw.abs() < 0.6 {
-                let inst = (yaw / dx as f64).clamp(-0.05, 0.05);
-                st.yaw_rate = if st.fit_samples == 0 { inst } else { st.yaw_rate * 0.85 + inst * 0.15 };
+            // Only pairs where the camera actually turned teach anything:
+            // counts moving while the camera stands (menus, loading) would
+            // fit a zero rate and warp nowhere. A position jump (spawn,
+            // teleport, cut) is not a mouse turn either, however it rotates.
+            let jumped = ((to_world[3][0] - prev_world[3][0]).powi(2)
+                + (to_world[3][1] - prev_world[3][1]).powi(2)
+                + (to_world[3][2] - prev_world[3][2]).powi(2))
+                .sqrt()
+                > 2.0;
+            static PAIR_LOGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if PAIR_LOGS.fetch_add(1, Relaxed) < 12 {
+                tracing::info!(
+                    yaw, pitch, dx, dy, jumped,
+                    "frame warp pair: measured rotation vs mouse counts"
+                );
             }
-            if dy != 0 && pitch.abs() < 0.6 {
-                let inst = (pitch / dy as f64).clamp(-0.05, 0.05);
-                st.pitch_rate = if st.fit_samples == 0 { inst } else { st.pitch_rate * 0.85 + inst * 0.15 };
+            let mut learned = false;
+            if !jumped && dx != 0 && yaw.abs() > 1e-3 && yaw.abs() < 0.6 {
+                let inst = yaw / dx as f64;
+                if inst.abs() <= 0.01 {
+                    st.yaw_rate = if st.fit_samples == 0 { inst } else { st.yaw_rate * 0.85 + inst * 0.15 };
+                    learned = true;
+                }
             }
-            if dx != 0 || dy != 0 {
+            if !jumped && dy != 0 && pitch.abs() > 1e-3 && pitch.abs() < 0.6 {
+                let inst = pitch / dy as f64;
+                if inst.abs() <= 0.01 {
+                    st.pitch_rate = if st.fit_samples == 0 { inst } else { st.pitch_rate * 0.85 + inst * 0.15 };
+                    learned = true;
+                }
+            }
+            if learned {
+                let before = st.fit_samples;
                 st.fit_samples += 1;
+                if matches!(st.fit_samples, 1 | 4) && before < st.fit_samples {
+                    tracing::info!(
+                        samples = st.fit_samples,
+                        yaw_rate = st.yaw_rate,
+                        pitch_rate = st.pitch_rate,
+                        measured_yaw = yaw,
+                        measured_pitch = pitch,
+                        dx,
+                        dy,
+                        "frame warp: fitting mouse sensitivity"
+                    );
+                }
             }
         }
     }
     st.last_latch = Some((to_world, counts_at_latch));
+    if st.fit_samples >= 8 && !st.fit_said {
+        st.fit_said = true;
+        tracing::info!(
+            yaw_rate = st.yaw_rate,
+            pitch_rate = st.pitch_rate,
+            "frame warp: mouse sensitivity fitted; warping to the newest mouse camera"
+        );
+    }
     let (now_x, now_y) = mouse_counts();
     let (dx, dy) = (now_x - counts_at_latch.0, now_y - counts_at_latch.1);
     if st.fit_samples < 8 || (st.yaw_rate == 0.0 && st.pitch_rate == 0.0) {

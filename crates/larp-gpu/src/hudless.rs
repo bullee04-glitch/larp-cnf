@@ -35,7 +35,14 @@ use crate::pipeline::host::HostPipeline;
 /// frame's colour, the frame's last draw into the texture it presents.
 /// The hashes are the shaders' content hashes (`pipeline.rs` `Shader::hash`,
 /// blake3's first 16 hex digits), as `victory-gpu` names the same draw.
-pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
+/// Two builds' pairs: `:38`'s original, and the one this title build draws
+/// (vertex `8652ce3974dde3c4`, pixel `76cf21306691cd0c`, logged live at the
+/// not-composite path): with neither matching, no colour without the
+/// interface was ever copied and frame generation ran without one.
+pub(crate) const INTERFACE_COMPOSITES: [[&str; 2]; 2] = [
+    ["0602c2384acbb3b2", "a78d088fa55aa495"],
+    ["8652ce3974dde3c4", "76cf21306691cd0c"],
+];
 
 /// Whether draws are looked at for the colour without the interface:
 /// frame generation is on (`crate::dlssfg`), and the capture has not been
@@ -55,7 +62,7 @@ pub(crate) fn wanted() -> bool {
             tracing::info!("hudless: LARP_FG_HUDLESS=0, interface capture off");
         }
     }
-    !OFF.load(Ordering::Relaxed) && crate::dlssfg::generated_each() != 0
+    !OFF.load(Ordering::Relaxed) && (crate::dlssfg::generated_each() != 0 || crate::latewarp::enabled())
 }
 
 /// The host textures of the last presents (their addresses): the textures
@@ -126,8 +133,10 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown) {
         return;
     }
-    let composite =
-        triangle && INTERFACE_COMPOSITE.iter().all(|hash| pipeline.stages.iter().any(|s| s.shader.hash == *hash));
+    let composite = triangle
+        && INTERFACE_COMPOSITES
+            .iter()
+            .any(|pair| pair.iter().all(|hash| pipeline.stages.iter().any(|s| s.shader.hash == *hash)));
     if !composite {
         HUD_COUNTS[HUD_OTHERS].fetch_add(1, Ordering::Relaxed);
         static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());

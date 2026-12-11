@@ -926,7 +926,8 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     // Streamline's frame generation (`crate::slfg`) tags the same copies.
-    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
+    // Frame Warp (`crate::latewarp`) needs the same inputs with FG off.
+    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) && !crate::latewarp::enabled() {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
@@ -2117,10 +2118,20 @@ pub(crate) fn present(
         // Frame generation is off. Reflex 2 Frame Warp (`crate::latewarp`),
         // when asked for, warps this frame in place first; the plain present
         // below then shows it as usual.
-        if crate::latewarp::enabled()
-            && let Some(inputs) = held(&SUBMITTED).take()
-            && let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs))
-        {
+        if crate::latewarp::enabled() {
+            static WARP_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            let inputs = held(&SUBMITTED).take();
+            if inputs.is_none() && !WARP_SAID.swap(true, Relaxed) {
+                tracing::info!("frame warp: no submitted DLSS inputs at present (dispatched not called or already taken)");
+            }
+            let view = inputs.as_ref().and_then(|i| {
+                let v = i.camera.as_ref().and_then(|camera| View::of(camera, i));
+                if v.is_none() && !WARP_SAID.load(Relaxed) {
+                    tracing::info!(camera = ?i.camera, "frame warp: no usable camera view from the dispatch");
+                }
+                v
+            });
+            if let (Some(inputs), Some(view)) = (inputs, view) {
             crate::latewarp::try_warp(
                 host,
                 shown,
@@ -2133,6 +2144,7 @@ pub(crate) fn present(
                 size,
                 format,
             );
+            }
         }
         // Off, and nothing of ours is left.
         return false;
