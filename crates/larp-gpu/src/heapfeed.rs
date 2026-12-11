@@ -1747,6 +1747,29 @@ fn lie_line(frames: f64) {
     );
 }
 
+/// Merges consecutively queued copies that are contiguous in both the
+/// staging buffer and the card buffer (same buffer, in queued order) into
+/// single copies: fewer copy commands for the runs announcements usually
+/// produce, with last-writer order preserved. Pieces accounting must
+/// already have happened (the merged entry carries the summed piece count).
+fn merge_queued(queued: Vec<Queued>) -> Vec<Queued> {
+    use windows::core::Interface as _;
+    let mut out: Vec<Queued> = Vec::with_capacity(queued.len());
+    for q in queued {
+        if let Some(last) = out.last_mut()
+            && last.buffer.as_raw() == q.buffer.as_raw()
+            && q.offset == last.offset + last.len
+            && q.at == last.at + last.len
+        {
+            last.len += q.len;
+            last.pieces += q.pieces;
+            continue;
+        }
+        out.push(q);
+    }
+    out
+}
+
 /// Whether copies wait for a submission ([`send`]).
 pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
@@ -1778,6 +1801,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
         }
         let queued = std::mem::take(&mut feed.queued);
         take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
+        let queued = merge_queued(queued);
         let heap = feed.heap.as_ref()?;
         (queued, heap.shadow.buffer.clone())
     };
@@ -1800,6 +1824,7 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         }
         let queued = std::mem::take(&mut feed.queued);
         take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
+        let queued = merge_queued(queued);
         let Some(heap) = &feed.heap else { return };
         (queued, heap.shadow.buffer.clone())
     };
