@@ -485,6 +485,15 @@ mod sampler {
                 head.push(span(3, "fps", Tone::Dim));
             }
             let mut rows = vec![Row { band: Band::Head, spans: head }];
+            // The presets actually running: driver-forced (NVIDIA app) where
+            // set, else what the layer asked NGX for. FG has no asked preset
+            // of its own, so it reads as the driver's selection or default.
+            if crate::dlss::ngx().is_some() {
+                let (fg, sr, rr) = crate::dlss::effective_presets();
+                rows.push(line("FG preset", fg, Tone::Value));
+                rows.push(line("SR preset", sr, Tone::Value));
+                rows.push(line("RR preset", rr, Tone::Value));
+            }
             // The frames' times, a bar each, the top of the graph the
             // longest (at least 33.3 ms, a frame at 30 fps); one more than
             // half again as long as the median is a hitch.

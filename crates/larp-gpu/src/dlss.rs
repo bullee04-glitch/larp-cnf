@@ -758,6 +758,200 @@ pub(crate) fn evaluated_count() -> u64 {
     EVALUATED.load(Relaxed)
 }
 
+// NVDRS structs for reading the driver profile's NGX overrides (the values
+// the NVIDIA app's per-game DLSS rows write). Layouts and QueryInterface ids
+// follow nvapi.h as mirrored in NVIDIA Profile Inspector; sizes are asserted
+// because the version dword encodes sizeof.
+#[repr(C)]
+struct DrsSetting {
+    version: u32,
+    name: [u16; 2048],
+    id: u32,
+    ty: i32,
+    location: i32,
+    is_current_predefined: u32,
+    is_predefined_valid: u32,
+    predefined: [u8; 4100],
+    current: [u8; 4100],
+}
+
+#[repr(C)]
+struct DrsAppV4 {
+    version: u32,
+    is_predefined: u32,
+    app_name: [u16; 2048],
+    user_friendly_name: [u16; 2048],
+    launcher: [u16; 2048],
+    file_in_folder: [u16; 2048],
+    bitvector: u32,
+    command_line: [u16; 2048],
+}
+
+const _: () = assert!(std::mem::size_of::<DrsSetting>() == 12320);
+const _: () = assert!(std::mem::size_of::<DrsAppV4>() == 20492);
+const DRS_SETTING_VER: u32 = std::mem::size_of::<DrsSetting>() as u32 | (1 << 16);
+const DRS_APP_VER: u32 = std::mem::size_of::<DrsAppV4>() as u32 | (4 << 16);
+
+/// The driver profile's forced DLSS presets, where the NVIDIA app set them
+/// (override on and a preset selection made): `(frame generation, super
+/// resolution, ray reconstruction)`, each a preset number.
+struct DriverOverrides {
+    fg: Option<u32>,
+    sr: Option<u32>,
+    rr: Option<u32>,
+}
+
+fn driver_overrides() -> Option<&'static DriverOverrides> {
+    static READ: OnceLock<Option<DriverOverrides>> = OnceLock::new();
+    READ.get_or_init(read_driver_overrides).as_ref()
+}
+
+fn read_driver_overrides() -> Option<DriverOverrides> {
+    use std::ffi::c_void;
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    type Status = i32;
+    type FnQueryInterface = unsafe extern "system" fn(u32) -> *mut c_void;
+    type FnInit = unsafe extern "system" fn() -> Status;
+    type FnSession1 = unsafe extern "system" fn(*mut c_void) -> Status;
+    type FnCreateSession = unsafe extern "system" fn(*mut *mut c_void) -> Status;
+    type FnGetGlobal = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> Status;
+    type FnFindApp =
+        unsafe extern "system" fn(*mut c_void, *const u16, *mut *mut c_void, *mut DrsAppV4) -> Status;
+    type FnGetSetting =
+        unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut DrsSetting, *mut u32) -> Status;
+
+    let dll = wide("nvapi64.dll");
+    // SAFETY: a terminated module name; the library is the driver's NVAPI.
+    let module = unsafe { LoadLibraryW(dll.as_ptr()) };
+    if module.is_null() {
+        return None;
+    }
+    // SAFETY: the export's signature (`nvapi_QueryInterface`).
+    let Some(query_ptr) = (unsafe { GetProcAddress(module, b"nvapi_QueryInterface\0".as_ptr()) }) else {
+        return None;
+    };
+    let query: FnQueryInterface = unsafe { std::mem::transmute(query_ptr) };
+    let get = |id: u32| -> Option<*mut c_void> {
+        let p = unsafe { query(id) };
+        (!p.is_null()).then_some(p)
+    };
+    let initialize: FnInit = unsafe { std::mem::transmute(get(0x0150E828)?) };
+    let unload: FnInit = unsafe { std::mem::transmute(get(0xD22BDD7E)?) };
+    let create_session: FnCreateSession = unsafe { std::mem::transmute(get(0x0694D52E)?) };
+    let destroy_session: FnSession1 = unsafe { std::mem::transmute(get(0xDAD9CFF8)?) };
+    let load_settings: FnSession1 = unsafe { std::mem::transmute(get(0x375DBD6B)?) };
+    let get_global: FnGetGlobal = unsafe { std::mem::transmute(get(0x617BFF9F)?) };
+    let find_app: FnFindApp = unsafe { std::mem::transmute(get(0xEEE566B2)?) };
+    let get_setting: FnGetSetting = unsafe { std::mem::transmute(get(0xEA99498D)?) };
+
+    if unsafe { initialize() } != 0 {
+        return None;
+    }
+    let mut session: *mut c_void = std::ptr::null_mut();
+    if unsafe { create_session(&mut session) } != 0 || session.is_null() {
+        unsafe { unload() };
+        return None;
+    }
+    if unsafe { load_settings(session) } != 0 {
+        unsafe { destroy_session(session) };
+        unsafe { unload() };
+        return None;
+    }
+
+    let exe_name = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_default();
+    let mut profile: *mut c_void = std::ptr::null_mut();
+    let mut app: DrsAppV4 = unsafe { std::mem::zeroed() };
+    app.version = DRS_APP_VER;
+    let wname = wide(&exe_name);
+    let found = unsafe { find_app(session, wname.as_ptr(), &mut profile, &mut app) } == 0 && !profile.is_null();
+    if !found {
+        // No per-app profile: the global profile still carries effective values.
+        profile = std::ptr::null_mut();
+        if unsafe { get_global(session, &mut profile) } != 0 {
+            profile = std::ptr::null_mut();
+        }
+    }
+    let out = if profile.is_null() {
+        None
+    } else {
+        let value = |id: u32| -> Option<u32> {
+            let mut setting: DrsSetting = unsafe { std::mem::zeroed() };
+            setting.version = DRS_SETTING_VER;
+            let mut extra: u32 = 0;
+            // SAFETY: our session/profile/setting buffers as called above.
+            if unsafe { get_setting(session, profile, id, &mut setting, &mut extra) } != 0 {
+                return None;
+            }
+            Some(u32::from_le_bytes([
+                setting.current[0],
+                setting.current[1],
+                setting.current[2],
+                setting.current[3],
+            ]))
+        };
+        let forced = |enable: u32, preset: u32| -> Option<u32> {
+            // The override must be on (its effective value), and a preset
+            // selection made (non-zero), for the driver to force one.
+            if value(enable) == Some(1) {
+                value(preset).filter(|v| *v != 0)
+            } else {
+                None
+            }
+        };
+        Some(DriverOverrides {
+            fg: forced(0x10E41E03, 0x10E41DF1),
+            sr: forced(0x10E41E01, 0x10E41DF3),
+            rr: forced(0x10E41E02, 0x10E41DF7),
+        })
+    };
+    unsafe { destroy_session(session) };
+    unsafe { unload() };
+    out
+}
+
+/// The presets the game is actually running, for the F9 panel: what the
+/// driver profile forces (NVIDIA app overrides, read once), else what this
+/// layer asked NGX for. `(frame generation, super resolution, ray
+/// reconstruction)`; frame generation has no asked preset of its own, so
+/// without a driver override it reads as the driver's default model.
+pub(crate) fn effective_presets() -> (String, String, String) {
+    let over = driver_overrides();
+    // `asked` is a preset number; 0 means this layer asked for NGX's own
+    // default (so only a driver override differentiates the result).
+    let pick = |forced: Option<u32>, asked: u32| -> String {
+        match forced {
+            Some(v) if v != 0 => {
+                let eff = preset_name(v);
+                if asked == 0 || preset_name(asked) == eff {
+                    eff
+                } else {
+                    format!("{eff} (app {})", preset_name(asked))
+                }
+            }
+            _ => {
+                if asked == 0 {
+                    "driver default".to_owned()
+                } else {
+                    preset_name(asked)
+                }
+            }
+        }
+    };
+    let fg = match over.and_then(|o| o.fg) {
+        Some(v) if v != 0 => preset_name(v),
+        _ => "driver default".to_owned(),
+    };
+    let sr = match NGX.get() {
+        Some(n) => pick(over.and_then(|o| o.sr), n.preset),
+        None => "—".to_owned(),
+    };
+    let rr = pick(over.and_then(|o| o.rr), crate::rr::preset());
+    (fg, sr, rr)
+}
+
 /// Whether the Ray Reconstruction runtime (`nvngx_dlssd.dll`) is present:
 /// already loaded by NGX, or beside the executable / in the model folder.
 fn rr_runtime_present(model: Option<&str>) -> bool {
