@@ -940,19 +940,27 @@ pub(crate) fn applied_presets() -> (String, String, String) {
     let sr = if sr_used != u32::MAX {
         preset_name(sr_used)
     } else {
-        match NGX.get() {
-            Some(n) if n.preset != 0 => preset_name(n.preset),
-            Some(_) => "driver default".to_owned(),
-            None => "—".to_owned(),
+        // No SR feature made yet (RR carries every frame): show the preset
+        // creation would resolve to — the driver override, else the ask.
+        match driver_overrides().and_then(|o| o.sr) {
+            Some(v) => preset_name(v),
+            None => match NGX.get() {
+                Some(n) if n.preset != 0 => preset_name(n.preset),
+                Some(_) => "driver default".to_owned(),
+                None => "—".to_owned(),
+            },
         }
     };
     let rr_used = RR_USED.load(Relaxed);
     let rr = if rr_used != u32::MAX {
         preset_name(rr_used)
     } else {
-        match crate::rr::preset() {
-            0 => "driver default".to_owned(),
-            p => preset_name(p),
+        match driver_overrides().and_then(|o| o.rr) {
+            Some(v) => preset_name(v),
+            None => match crate::rr::preset() {
+                0 => "driver default".to_owned(),
+                p => preset_name(p),
+            },
         }
     };
     (fg, sr, rr)
