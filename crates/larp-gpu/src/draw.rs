@@ -3289,6 +3289,10 @@ impl State {
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
+        // A split starts a new host list: the byte-view cache's readable()
+        // registrations were made on the previous one, so entries must be
+        // registered again here (the cache itself stays valid as a map).
+        self.byte_views.clear();
         if self.targets_set {
             self.targets_viewed(list);
         } else {
@@ -6670,6 +6674,15 @@ impl State {
         };
         let key = (heap_key, words, kind_tag);
         if let Some(&cached) = self.byte_views.get(&key) {
+            // UAV writes are declared at every use (a copy whose writes do
+            // not stay must be re-declared after its writer ran): a cache
+            // hit must not skip that registration. Other kinds register
+            // once per (list, view, kind), which the first call did.
+            if kind == ResourceType::Uav
+                && let Some(view) = crate::descriptor::view(handle)
+            {
+                readable(list, kind, &view, None);
+            }
             return Some(cached);
         }
         let Some(view) = crate::descriptor::view(handle) else {
