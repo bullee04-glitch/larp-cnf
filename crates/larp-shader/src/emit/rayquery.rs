@@ -585,6 +585,15 @@ fn emit_ray_valid(
         // drivers implement DXIL `FMax(0.0, -0.0)` using `maxss` and return `-0.0`).
         let tmin_pos = s.m.cmp(c, pred::OGT, tmin, zero_f);
         let clamped_tmin = s.m.select(c, tmin_pos, tmin, zero_f);
+        // Flush positive denormals to +0.0: a compare may flush them
+        // (OLE(denorm, 0.0) reads true on some drivers) while the value itself
+        // survives the select, which would hand TraceRayInline a valid ray
+        // with TMin > TMax. Clamped is never negative here, so the unsigned
+        // bit-pattern compare against the smallest normal is exact.
+        let clamped_bits = s.m.cast(c, Cast::Bitcast, clamped_tmin, s.t.i32);
+        let min_normal_bits = s.m.i32(0x0080_0000);
+        let tiny = s.m.cmp(c, pred::IULT, clamped_bits, min_normal_bits);
+        let clamped_tmin = s.m.select(c, tiny, zero_f, clamped_tmin);
         let in_order = s.m.cmp(c, pred::OLE, clamped_tmin, tmax);
         (s.m.bin(c, Bin::And, tmin_ord, in_order), clamped_tmin)
     } else {
