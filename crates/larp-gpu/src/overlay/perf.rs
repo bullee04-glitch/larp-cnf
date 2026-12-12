@@ -139,7 +139,12 @@ fn session(t: u32) -> u32 {
 /// then count only the title's).
 pub(super) fn generation() -> (u32, &'static str, bool, bool) {
     if crate::streamline::active() {
-        let n = crate::dlssfg::generated_each() + 1;
+        // With the MFG Unlocker loaded, DLSS-G may present a different count
+        // than the one asked for (its detour overrides inside DLSS-G): show
+        // what Streamline actually presented, as the unlocker's own panel
+        // and the NVIDIA overlay do, not the requested count.
+        let asked = crate::dlssfg::actual_generated_each().unwrap_or_else(crate::dlssfg::generated_each);
+        let n = asked + 1;
         return if n > 1 { (n, "DLSS", false, true) } else { (0, "", false, true) };
     }
     match crate::dlssfg::running() {

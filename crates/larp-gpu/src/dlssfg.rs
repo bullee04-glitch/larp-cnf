@@ -378,6 +378,12 @@ fn wanted() -> (Generator, u32) {
 /// [`switch`], under the lock of [`PRESENTING`], which holds a presenting
 /// side exactly while they are not 0.
 static GENERATED_EACH: AtomicU32 = AtomicU32::new(0);
+
+/// The frames DLSS-G actually generated to each of the title's as of its
+/// last state poll (Streamline path): with the MFG Unlocker loaded this can
+/// differ from [`GENERATED_EACH`] (what we asked for) when the unlocker's
+/// detour overrides the count - the number the F9 panel then shows.
+static ACTUAL_GENERATED: AtomicU32 = AtomicU32::new(0);
 static RUNNING: AtomicU32 = AtomicU32::new(0);
 
 /// The most DLSS-G has said since (raised only: a transient 1 on resume
@@ -406,6 +412,14 @@ static SL_SIDE: Mutex<Option<Presenting>> = Mutex::new(None);
 /// The frames generated to each of the title's now (0: off).
 pub fn generated_each() -> u32 {
     GENERATED_EACH.load(Relaxed)
+}
+
+/// The frames actually generated to each of the title's now, where the MFG
+/// Unlocker may have overridden what we asked for (its detour applies inside
+/// DLSS-G, so Streamline's state poll is the only place the truth shows);
+/// `None` where no override can be in play (the caller keeps what was asked).
+pub(crate) fn actual_generated_each() -> Option<u32> {
+    crate::streamline::mfg_unlocker_loaded().then(|| ACTUAL_GENERATED.load(Relaxed))
 }
 
 /// The generator that generates now.
@@ -2143,6 +2157,7 @@ fn streamline_off() {
     crate::streamline::dlssg(false, 1);
     SL_EACH.store(0, Relaxed);
     GENERATED_EACH.store(0, Relaxed);
+    ACTUAL_GENERATED.store(0, Relaxed);
     RUNNING.store(0, Relaxed);
     if let Some(side) = held(&SL_SIDE).as_mut() {
         side.land();
@@ -2200,6 +2215,7 @@ fn streamline_frame(
     window: [u32; 2],
     format: DXGI_FORMAT,
     plain: bool,
+    captured_hudless: Option<ID3D12Resource>,
     count: u32,
 ) -> bool {
     let _zone = larp_tracy::zone!("frame generation: Streamline's inputs");
@@ -2240,6 +2256,7 @@ fn streamline_frame(
         if SL_WAS_ON.swap(false, Relaxed) {
             tracing::info!(reason, "DLSS frame generation: paused for frame");
         }
+        ACTUAL_GENERATED.store(0, Relaxed);
         crate::streamline::dlssg(false, count);
         false
     };
@@ -2315,6 +2332,12 @@ fn streamline_frame(
     // before its interface planes and our panel go over it (a copy where it
     // has the window's size, drawn stretched where not). With it DLSS-G
     // leaves the interface and the panel out of what it moves.
+    // The captured UI-free copy consumed by present() for this frame
+    // (hudless::presented): where it exists at the window size it, not
+    // shown (which may already have the interface composited into it), is
+    // the copy source below. Captured copies sit in COPY_DEST since the
+    // title's list copied into them (hudless::hudless_texture).
+    let captured = if size == window { captured_hudless } else { None };
     let hudless: Option<ID3D12Resource> = if size == window {
         p.pictures_for(size, format, 0, &[]).map(|pictures| pictures.kept.clone())
     } else {
@@ -2328,7 +2351,19 @@ fn streamline_frame(
         // picture and input copies in their states of rest, left in them.
         unsafe {
             if let Some(kept) = &hudless {
-                if stretch {
+                if let Some(source) = &captured {
+                    // Both are ours; source is in COPY_DEST since the title's
+                    // list copied into it, kept in PICTURE_REST.
+                    list.ResourceBarrier(&[
+                        transition(source, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                        transition(kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+                    ]);
+                    list.CopyResource(kept, source);
+                    list.ResourceBarrier(&[
+                        transition(kept, D3D12_RESOURCE_STATE_COPY_DEST, PICTURE_REST),
+                        transition(source, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                    ]);
+                } else if stretch {
                     let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
                     crate::barriers::record_textures(list, &read);
                     list.ResourceBarrier(&[transition(kept, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
@@ -2366,7 +2401,7 @@ fn streamline_frame(
             }),
         );
     });
-    p.retire(Box::new((hudless.clone(), inputs.copies.clone())));
+    p.retire(Box::new((hudless.clone(), captured.clone(), inputs.copies.clone())));
     if !ran || !tagged {
         return off(&mut earlier, &FAILED[Generator::Dlss.index()], "tag_failed");
     }
@@ -2430,6 +2465,9 @@ fn streamline_frame(
             0
         };
         crate::overlay::perf::presented_more(u64::from(extra));
+        if status == 0 {
+            ACTUAL_GENERATED.store(extra, Relaxed);
+        }
         // What the menu offers and a count asked for is held to (monotonic:
         // a transient 1 on resume never downgrades an offered 4x).
         raise_most(&DLSS_MOST, most);
@@ -2559,7 +2597,14 @@ pub(crate) fn present(
         } else if let Some(p) = held(&PRESENTING).as_mut() {
             p.land();
         }
-        return streamline_frame(host, swap_chain, shown, size, window, format, plain, target.1);
+        return streamline_frame(host, swap_chain, shown, size, window, format, plain, hudless, target.1);
+    }
+    if SL_EACH.load(Relaxed) != 0 {
+        // Leaving Streamline DLSS-G (another generator, or Streamline went
+        // away): turn it off first, or slDLSSGSetOptions(mode=1) keeps
+        // generating on this swap chain while switch()/pacer() present it
+        // their way.
+        streamline_off();
     }
     let mut presenting = held(&PRESENTING);
     let _zone = larp_tracy::zone!("frame generation: present");
