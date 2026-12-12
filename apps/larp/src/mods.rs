@@ -97,7 +97,7 @@ fn mfg_candidates() -> Vec<PathBuf> {
 /// What MFG Unlocker needs that is not there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Missing {
-    /// Streamline's files (`larp_hle::slfg::find_runtime`).
+    /// Streamline's files (`find_streamline_runtime`).
     Streamline,
     /// The unlocker's own `winmm.dll`.
     Proxy,
@@ -108,7 +108,7 @@ enum Missing {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FgChoice {
     /// The Streamline backend is picked for the unlocker
-    /// (`larp_hle::slfg::prefer`); else the backend is as without it.
+    /// (the DLL path is handed to Streamline's loader); else the backend is as without it.
     streamline: bool,
     /// What the one warning is of, if there is one.
     warn: Option<Missing>,
@@ -750,8 +750,8 @@ mod fg_choice_tests {
         assert_eq!(picked, 1);
     }
 
-    fn missed(file: &'static str, searched: &[&str]) -> larp_hle::slfg::MissingFile {
-        larp_hle::slfg::MissingFile { file, searched: searched.iter().map(PathBuf::from).collect() }
+    fn missed(file: &'static str, searched: &[&str]) -> StreamlineMissing {
+        StreamlineMissing { file, searched: searched.iter().map(PathBuf::from).collect() }
     }
 
     #[test]

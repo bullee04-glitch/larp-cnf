@@ -466,7 +466,11 @@ fn dlss_int8_fg() -> bool {
     match std::env::var("LARP_DLSS_INT8_FG").as_deref().map(str::trim) {
         Ok("1") => true,
         Ok("0") => false,
-        _ => std::env::var_os("LARP_MFG_UNLOCKER").is_some_and(|p| !p.is_empty()),
+        _ => std::env::var_os("LARP_MFG_UNLOCKER").is_some_and(|p| {
+            let s = p.to_string_lossy();
+            let s = s.trim().to_ascii_lowercase();
+            !s.is_empty() && !matches!(s.as_str(), "0" | "off" | "false" | "no")
+        }),
     }
 }
 

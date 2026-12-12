@@ -3302,7 +3302,12 @@ fn mfg_input_gate() -> bool {
             std::env::var("LARP_MFG_INPUT_GATE").ok().as_deref().map(str::trim),
             Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
         );
-        !off && std::env::var_os("LARP_MFG_UNLOCKER").is_some_and(|v| !v.is_empty())
+        let asked = std::env::var_os("LARP_MFG_UNLOCKER").is_some_and(|v| {
+            let s = v.to_string_lossy();
+            let s = s.trim().to_ascii_lowercase();
+            !s.is_empty() && !matches!(s.as_str(), "0" | "off" | "false" | "no")
+        });
+        !off && asked
     })
 }
 
