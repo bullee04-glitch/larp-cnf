@@ -337,24 +337,27 @@ fn spare_state() -> crate::draw::State {
     SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default()
 }
 
-/// A host list that has run and was given back ([`IDLE`]), if one is kept.
-fn idle_list() -> Option<crate::host::HostList> {
+/// A host list that has run and was given back ([`IDLE`]), if one is kept:
+/// only one of the same kind (`compute`): a DIRECT list cannot be submitted
+/// on the compute queue, nor a COMPUTE list on the graphics queue.
+fn idle_list(compute: bool) -> Option<crate::host::HostList> {
     let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-    let Idle(list, bytes) = idle.0.pop()?;
+    let at = idle.0.iter().rposition(|Idle(list, _)| list.compute == compute)?;
+    let Idle(list, bytes) = idle.0.remove(at);
     idle.1 -= bytes;
     Some(list)
 }
 
 /// A host list open for recording on one of this thread's allocators (for
 /// the part after a cut): one that has run, or a new one.
-fn fresh_list() -> Option<crate::host::HostList> {
-    match idle_list() {
+fn fresh_list(compute: bool) -> Option<crate::host::HostList> {
+    match idle_list(compute) {
         Some(list) => {
             list.open();
             Some(list)
         }
         None => crate::host::host().and_then(|h| {
-            let mut list = h.new_list().ok()?;
+            let mut list = h.new_list_for(compute).ok()?;
             list.mark_title();
             Some(list)
         }),
@@ -365,10 +368,10 @@ fn fresh_list() -> Option<crate::host::HostList> {
 /// submission takes: the title's next call on its list is a reset, which
 /// opens it on the thread that records ([`reset`]). One that has run, or a
 /// new one.
-fn spare_list() -> Option<crate::host::HostList> {
-    idle_list().or_else(|| {
+fn spare_list(compute: bool) -> Option<crate::host::HostList> {
+    idle_list(compute).or_else(|| {
         crate::host::host().and_then(|h| {
-            let mut list = h.new_closed_list().ok()?;
+            let mut list = h.new_closed_list_for(compute).ok()?;
             list.mark_title();
             Some(list)
         })
@@ -497,7 +500,7 @@ fn cut_with(
     this: This,
     wait: ValueWait,
     forward_pix: bool,
-    make_fresh: impl FnOnce() -> Option<crate::host::HostList>,
+    make_fresh: impl FnOnce(bool) -> Option<crate::host::HostList>,
 ) {
     waited_at(&wait);
     if this.is_null() {
@@ -513,7 +516,7 @@ fn cut_with(
         list.gate.push(wait);
         return;
     }
-    let Some(fresh) = make_fresh() else {
+    let Some(fresh) = make_fresh(current.compute) else {
         // shortcut: without a new host list the wait stands before the part
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -608,7 +611,7 @@ fn end_at_write_with(
     what: Written,
     bytes: usize,
     forward_pix: bool,
-    make_fresh: impl FnOnce() -> Option<crate::host::HostList>,
+    make_fresh: impl FnOnce(bool) -> Option<crate::host::HostList>,
 ) {
     use crate::queues::{WRITE_ENDED, WRITE_JOINED, WRITE_NO_LIST, write};
     // SAFETY: the title passes one of our lists; a list is recorded by one
@@ -627,7 +630,7 @@ fn end_at_write_with(
         return;
     }
     defer_write_on(current, address, what, bytes);
-    let Some(fresh) = make_fresh() else {
+    let Some(fresh) = make_fresh(current.compute) else {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             tracing::warn!(
@@ -722,12 +725,12 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = spare_list() else {
-            continue;
-        };
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        let Some(fresh) = spare_list(list.kind == 2) else {
+            continue;
+        };
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
@@ -817,12 +820,12 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.extend_from_slice(places);
             continue;
         }
-        let Some(fresh) = spare_list() else {
-            continue;
-        };
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        let Some(fresh) = spare_list(list.kind == 2) else {
+            continue;
+        };
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
@@ -971,7 +974,7 @@ fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
                 }
             }),
             Made::Front => None,
-            Made::Back => spare_list(),
+            Made::Back => spare_list(kind == 2),
         },
         state: {
             let mut state = crate::draw::State::default();
@@ -3212,7 +3215,7 @@ mod pix_table_tests {
             reference: 0,
             mask: None,
         };
-        cut_with(this, zero_wait, true, || Some(part1));
+        cut_with(this, zero_wait, true, |_compute| Some(part1));
 
         // Part 0 closed with 2 balanced EndEvents; Part 1 immediately replayed
         // both open BeginEvent scopes in stack order.
@@ -3242,7 +3245,7 @@ mod pix_table_tests {
         apply_pix_marker_if(this, DecodedMarker::end_event(), true);
         apply_pix_marker_if(this, marker(EventKind::BeginEvent, "Lighting"), true);
         let (part2, log2) = mock_host_list();
-        end_at_write_with(this, scratch_addr, Written::Value(2), 4, true, || {
+        end_at_write_with(this, scratch_addr, Written::Value(2), 4, true, |_compute| {
             Some(part2)
         });
 

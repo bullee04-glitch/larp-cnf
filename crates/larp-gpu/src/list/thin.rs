@@ -435,7 +435,10 @@ static WORK: Condvar = Condvar::new();
 
 
 /// Lists of ours no recording uses.
-static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// Back lists kept for reuse, with the kind they were made for: a back list's
+/// host list is of its kind's type (DIRECT or COMPUTE), so only a back of the
+/// same kind may be handed to a recording of that kind.
+static BACKS: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
 
 /// A title list's calls, handed over in chunks, and the list of ours they
 /// are made on.
@@ -638,8 +641,10 @@ impl Drop for Recording {
             }
             const BACKS_MOST: usize = 256;
             let keep = {
+                // SAFETY: `back_list` made it with `Box::into_raw`; nobody uses it in Drop.
+                let kind = unsafe { (*(inner.back as *mut List)).kind };
                 let mut backs = held(&BACKS);
-                (backs.len() < BACKS_MOST).then(|| backs.push(inner.back)).is_some()
+                (backs.len() < BACKS_MOST).then(|| backs.push((inner.back, kind))).is_some()
             };
             if !keep {
                 // SAFETY: `back_list` made it with `Box::into_raw`; nobody uses it.
@@ -655,8 +660,13 @@ impl Drop for Recording {
 
 /// A list of ours, closed (opened by its stream's first call, a reset).
 fn back_list(kind: u32) -> This {
-    if let Some(back) = held(&BACKS).pop() {
-        // SAFETY: a list of ours nobody uses.
+    let pooled = {
+        let mut backs = held(&BACKS);
+        backs.iter().rposition(|&(_, k)| k == kind).map(|at| backs.remove(at).0)
+    };
+    if let Some(back) = pooled {
+        // SAFETY: a list of ours nobody uses, made for this kind (its host
+        // list is of this kind's type); only the recorded kind is restated.
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;
     }

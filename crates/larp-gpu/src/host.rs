@@ -7970,6 +7970,12 @@ impl Host {
         self.counted_list(true, compute)
     }
 
+    /// A new closed list for either graphics (`compute = false`) or compute (`compute = true`).
+    #[track_caller]
+    pub(crate) fn new_closed_list_for(&self, compute: bool) -> windows::core::Result<HostList> {
+        self.counted_list(false, compute)
+    }
+
     #[track_caller]
     fn counted_list(&self, open: bool, compute: bool) -> windows::core::Result<HostList> {
         crate::made::at("host list", 0);
@@ -9457,7 +9463,7 @@ impl Host {
                         allocator.Reset()?;
                         list.Reset(allocator, None)
                     })?;
-                    crate::cardzones::layer(list, true, "layer: card copies brought up to date");
+                    crate::cardzones::layer(list, ahead, "layer: card copies brought up to date");
                     let copies = |shadow: &crate::shadow::Shadow, staging: &ID3D12Resource, ranges: &[(usize, usize)]| {
                         for &(a, b) in ranges {
                             list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
@@ -9554,7 +9560,7 @@ impl Host {
                         allocator.Reset()?;
                         list.Reset(allocator, None)
                     })?;
-                    crate::cardzones::layer(list, true, "layer: copies between card copies");
+                    crate::cardzones::layer(list, ahead, "layer: copies between card copies");
                     for c in &copies {
                         list.CopyBufferRegion(&c.dst.buffer, c.to, &c.src.buffer, c.from, c.len);
                     }
@@ -11566,6 +11572,7 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
         let card = self.card_before(runs, &back, flown, prelude_sends.as_mut());
+        let card_sends = self.sends_made.load(Ordering::Relaxed);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
@@ -11618,6 +11625,15 @@ impl Host {
             // of the submission's own lists on the graphics queue.
             if let Some(prelude) = &mut prelude_sends {
                 self.flush_prelude_sends(prelude);
+            }
+            if card_sends {
+                // card_before's coalesced lists executed just above, after
+                // the first sends signal was already queued ahead of them:
+                // signal again behind them and move sends_at there, so
+                // compute submissions waiting on sends_at also wait for the
+                // copies/hashes those lists carry.
+                self.sends_made.store(true, Ordering::Relaxed);
+                self.sends_signal(&mut submitted, late);
             }
             let signalled = crate::submitzones::host(|| {
                 // The compute queue's lists and the relay's fetch go to the
