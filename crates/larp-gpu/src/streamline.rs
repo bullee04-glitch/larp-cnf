@@ -384,9 +384,24 @@ pub(crate) fn init(device: &ID3D12Device) {
 /// startup calls this before creating the host device; `init` also calls it
 /// before `slInit` for callers that create the host directly.
 pub(crate) fn load_mfg_unlocker() {
+    if MFG_UNLOCKER_LOADED.load(Relaxed) {
+        return;
+    }
+    if crate::mfg::external_loaded() {
+        // CNF's mods loader already loaded the external DLL itself; adopt its
+        // state instead of loading it a second time here.
+        MFG_UNLOCKER_LOADED.store(true, Relaxed);
+        return;
+    }
+    let Some(path) = std::env::var_os("LARP_MFG_UNLOCKER").filter(|p| !p.is_empty()) else { return };
+    // `1`/`true`/`on` is the mods loader's boolean ask, not a DLL path: treating
+    // it as one resolves to `<cwd>\1`, fails, and would consume the one-shot load
+    // below before the mods loader (or a later path value) ever runs.
+    if crate::mfg::parse_enabled(Some(&path.to_string_lossy())) {
+        return;
+    }
     static LOAD: std::sync::Once = std::sync::Once::new();
-    LOAD.call_once(|| {
-        let Some(path) = std::env::var_os("LARP_MFG_UNLOCKER").filter(|p| !p.is_empty()) else { return };
+    LOAD.call_once(move || {
         if dlss_int8_wanted() && dlss_int8_fg() {
             tracing::info!(
                 "MFG Unlocker: not loaded; DLSS INT8 provides frame generation (the two crash together; LARP_DLSS_INT8_FG)"
@@ -422,7 +437,7 @@ static MFG_UNLOCKER_LOADED: std::sync::atomic::AtomicBool = std::sync::atomic::A
 /// Streamline refuses is still stepped down ([`stepped_down_max`]).
 /// `LARP_MFG_STREAMLINE_MOST=1` holds to Streamline's most anyway (#198).
 pub(crate) fn mfg_unlocker_loaded() -> bool {
-    MFG_UNLOCKER_LOADED.load(Relaxed)
+    (MFG_UNLOCKER_LOADED.load(Relaxed) || crate::mfg::external_loaded())
         && !matches!(std::env::var("LARP_MFG_STREAMLINE_MOST").as_deref().map(str::trim), Ok("1"))
 }
 
