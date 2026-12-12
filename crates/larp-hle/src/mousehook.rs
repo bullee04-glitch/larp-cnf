@@ -158,6 +158,24 @@ pub fn clear_motion() {
     CAM_DY.store(0, Ordering::Relaxed);
 }
 
+/// The MFG Unlocker overlay menu is open (tracked by the gameinput mouse poll
+/// from the Unlocker's log): while open the look takes nothing, so mouse
+/// movement aimed at the overlay cannot turn the camera (ported from VODKA).
+static MFG_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// Whether the MFG Unlocker overlay is open (the mouse poll tracks it).
+pub fn mfg_open() -> bool {
+    MFG_OPEN.load(Ordering::Relaxed)
+}
+
+/// Marks the MFG Unlocker overlay open/closed; opening discards accumulated
+/// raw counts so nothing gathered for the overlay leaks into the look.
+pub fn set_mfg_open(on: bool) {
+    if MFG_OPEN.swap(on, Ordering::Relaxed) != on && on {
+        clear_motion();
+    }
+}
+
 /// Whether the mouse turns the camera directly now: the hook is in, the
 /// title asked for the camera lately, and no weapon / radio wheel is open.
 /// Otherwise the mouse goes to the right stick.
@@ -175,6 +193,14 @@ pub fn camera_live() -> bool {
 fn take_motion(block: usize) -> (i32, i32) {
     let now = now_us();
     let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
+    if MFG_OPEN.load(Ordering::Relaxed) {
+        // The MFG Unlocker overlay owns the mouse: discard what gathered for
+        // it and hand the camera nothing (VODKA v5 gate semantics).
+        CAM_DX.store(0, Ordering::Relaxed);
+        CAM_DY.store(0, Ordering::Relaxed);
+        *BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0, 0, 0);
+        return (0, 0);
+    }
     let mut latch = BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
     let (last_block, last_us, last_dx, last_dy) = *latch;
     if block != last_block && last_block != 0 && now.saturating_sub(last_us) < BLEND_US {

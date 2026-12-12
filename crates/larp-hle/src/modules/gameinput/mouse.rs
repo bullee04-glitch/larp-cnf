@@ -3291,8 +3291,213 @@ fn ijkl_right_stick(keys: &[KeyState], flying: bool, flight: &FlightBinds) -> (f
     normalize_unit_circle(axis(b'L') - axis(b'J'), axis(b'I') - axis(b'K'))
 }
 
+/// Whether Insert presses gate game input while the MFG Unlocker overlay is
+/// open: only when the layer was asked to load the Unlocker
+/// (`LARP_MFG_UNLOCKER`, set by the launcher), unless opted out with
+/// `LARP_MFG_INPUT_GATE=0`. Ported from VODKA's mnk poll (v5 semantics).
+fn mfg_input_gate() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let off = matches!(
+            std::env::var("LARP_MFG_INPUT_GATE").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
+        );
+        !off && std::env::var_os("LARP_MFG_UNLOCKER").is_some_and(|v| !v.is_empty())
+    })
+}
+
+static MFG_INSERT_HELD: AtomicBool = AtomicBool::new(false);
+
+/// Tracks the Unlocker's Insert toggle (VK_INSERT, 0x2D) by physical key
+/// state: on a rising edge, the overlay state the press wants. The caller
+/// decides from the log state whether to apply it (see `poll_mfg_overlay`).
+fn poll_mfg_insert_edge() -> Option<bool> {
+    // SAFETY: plain Win32 query.
+    let down = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x2D) } < 0;
+    let prev = MFG_INSERT_HELD.swap(down, Ordering::Relaxed);
+    if down && !prev {
+        Some(!crate::mousehook::mfg_open())
+    } else {
+        None
+    }
+}
+
+/// Applies an overlay state to the gate, logging the change.
+fn apply_mfg_open(open: bool, source: &str) {
+    if crate::mousehook::mfg_open() != open {
+        crate::mousehook::set_mfg_open(open);
+        tracing::info!(open, "MFG Unlocker overlay ({source}): game input gated/released");
+    }
+}
+
+/// Gate arbitration state for `poll_mfg_overlay`.
+struct MfgGate {
+    /// An Insert press waiting for the log to confirm it (when, wanted state).
+    pending: Option<(Instant, bool)>,
+    /// The log went silent after an override press: stay with the override
+    /// until a new route line arrives and resyncs to the log.
+    suppress_log: bool,
+    /// The log's last route-line change seen by the previous poll.
+    last_change: Option<Instant>,
+}
+
+fn mfg_gate() -> std::sync::MutexGuard<'static, MfgGate> {
+    static GATE: OnceLock<Mutex<MfgGate>> = OnceLock::new();
+    GATE.get_or_init(|| {
+        Mutex::new(MfgGate {
+            pending: None,
+            suppress_log: false,
+            last_change: None,
+        })
+    })
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Polling state for the Unlocker log tail (see `poll_mfg_overlay`).
+struct MfgLog {
+    path: Option<PathBuf>,
+    offset: u64,
+    partial: String,
+    state: Option<bool>,
+    changed_at: Option<Instant>,
+}
+
+fn mfg_log() -> std::sync::MutexGuard<'static, MfgLog> {
+    static LOG: OnceLock<Mutex<MfgLog>> = OnceLock::new();
+    LOG.get_or_init(|| {
+        Mutex::new(MfgLog {
+            path: None,
+            offset: 0,
+            partial: String::new(),
+            state: None,
+            changed_at: None,
+        })
+    })
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+}
+
+/// The Unlocker's current session log beside the executable (newest
+/// `RTXMFG-*.log`, rotated `.previous*` files excluded).
+fn unlocker_log_path() -> Option<PathBuf> {
+    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in std::fs::read_dir(&dir).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("RTXMFG-") || !name.ends_with(".log") || name.contains(".previous") {
+            continue;
+        }
+        let modified = entry.metadata().and_then(|m| m.modified()).ok()?;
+        if best.as_ref().is_none_or(|(t, _)| modified > *t) {
+            best = Some((modified, entry.path()));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// The overlay state the Unlocker's own log last reported, if any:
+/// `MFG_PROXY_UI mouse-route=...` lines are written while its menu is open
+/// (its mouse routing installed), `mouse-route closed` when it closes.
+fn mfg_overlay_from_unlocker_log() -> Option<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut g = mfg_log();
+    if g.path.is_none() {
+        g.path = unlocker_log_path();
+    }
+    let path = g.path.clone()?;
+    let mut file = std::fs::File::open(&path).ok()?;
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if len < g.offset {
+        g.offset = 0;
+        g.partial.clear();
+    }
+    if len > g.offset {
+        if file.seek(SeekFrom::Start(g.offset)).is_ok() {
+            let mut buf = Vec::new();
+            if file.read_to_end(&mut buf).is_ok() {
+                g.offset = len;
+                g.partial.push_str(&String::from_utf8_lossy(&buf));
+                let mut rest = std::mem::take(&mut g.partial);
+                while let Some(i) = rest.find('\n') {
+                    let line = rest[..i].to_string();
+                    rest = rest[i + 1..].to_string();
+                    if line.contains("mouse-route closed") {
+                        g.state = Some(false);
+                        g.changed_at = Some(Instant::now());
+                    } else if line.contains("mouse-route=") {
+                        g.state = Some(true);
+                        g.changed_at = Some(Instant::now());
+                    }
+                }
+                g.partial = rest;
+            }
+        }
+    }
+    g.state
+}
+
+/// Gates game input while the MFG Unlocker overlay is open. The Unlocker's
+/// log route state is the ground truth (mirroring Insert alone desyncs
+/// whenever a press is missed or the menu toggles by another route); the
+/// Insert edge tracking is only the fallback before its first route line.
+fn poll_mfg_overlay() {
+    if !mfg_input_gate() {
+        return;
+    }
+    let log_state = mfg_overlay_from_unlocker_log();
+    let edge = poll_mfg_insert_edge();
+    let changed_at = mfg_log().changed_at;
+    let mut g = mfg_gate();
+    // A fresh route line is ground truth: resync to it immediately.
+    if changed_at != g.last_change {
+        g.last_change = changed_at;
+        g.suppress_log = false;
+        g.pending = None;
+        if let Some(open) = log_state {
+            drop(g);
+            apply_mfg_open(open, "log");
+        }
+        return;
+    }
+    if let Some(desired) = edge {
+        if log_state.is_none() {
+            // No log ground truth yet this run: apply the press now.
+            drop(g);
+            apply_mfg_open(desired, "Insert");
+            return;
+        }
+        g.pending = Some((Instant::now(), desired));
+        return;
+    }
+    if g.suppress_log {
+        // Staying with the override until a new route line arrives.
+        return;
+    }
+    if let Some((since, desired)) = g.pending {
+        if since.elapsed() >= std::time::Duration::from_millis(600) {
+            // The log stayed silent after the press (the menu toggles by a
+            // route the log does not record, or a press the Unlocker missed
+            // while the game was unfocused): trust the key.
+            g.pending = None;
+            g.suppress_log = true;
+            drop(g);
+            apply_mfg_open(desired, "Insert override");
+        }
+    }
+}
+
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
+    poll_mfg_overlay();
+    if crate::mousehook::mfg_open() {
+        // MFG Unlocker overlay owns the mouse: neutral pad; the look's own
+        // take_motion guard discards deltas gathered meanwhile. Capture and
+        // cursor hiding stay exactly as stock (VODKA v5 semantics).
+        return PadState::default();
+    }
     let cfg = load_config();
 
     let direct_active = crate::mousehook::active();
