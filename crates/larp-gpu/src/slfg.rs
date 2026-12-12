@@ -688,6 +688,11 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     log_version(sl, abi::FEATURE_REFLEX, "Reflex");
     let reflex = functions.reflex_set_options.is_some() && functions.reflex_sleep.is_some() && functions.pcl_set_marker.is_some();
     let have = reflex && functions.dlssg_set_options.is_some() && functions.dlssg_get_state.is_some();
+    if have {
+        // The FG preset in effect: the driver override this layer read (the
+        // driver applies it inside DLSS-G), recorded for the F9 panel.
+        crate::dlss::note_fg_preset(crate::dlss::driver_overrides().and_then(|o| o.fg));
+    }
     let _ = FUNCTIONS.set(functions);
     REFLEX_READY.store(reflex, Release);
     let queue = if have { proxied_queue(sl, device) } else { None };
