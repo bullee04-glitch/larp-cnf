@@ -794,14 +794,16 @@ const DRS_APP_VER: u32 = std::mem::size_of::<DrsAppV4>() as u32 | (4 << 16);
 
 /// The driver profile's forced DLSS presets, where the NVIDIA app set them
 /// (override on and a preset selection made): `(frame generation, super
-/// resolution, ray reconstruction)`, each a preset number.
-struct DriverOverrides {
-    fg: Option<u32>,
-    sr: Option<u32>,
-    rr: Option<u32>,
+/// resolution, ray reconstruction)`, each a preset number. Read once per
+/// process; feature creation applies these as its preset hints, so the game
+/// runs the NVIDIA app's presets (see [`applied_presets`]).
+pub(crate) struct DriverOverrides {
+    pub(crate) fg: Option<u32>,
+    pub(crate) sr: Option<u32>,
+    pub(crate) rr: Option<u32>,
 }
 
-fn driver_overrides() -> Option<&'static DriverOverrides> {
+pub(crate) fn driver_overrides() -> Option<&'static DriverOverrides> {
     static READ: OnceLock<Option<DriverOverrides>> = OnceLock::new();
     READ.get_or_init(read_driver_overrides).as_ref()
 }
@@ -912,43 +914,47 @@ fn read_driver_overrides() -> Option<DriverOverrides> {
     out
 }
 
-/// The presets the game is actually running, for the F9 panel: what the
-/// driver profile forces (NVIDIA app overrides, read once), else what this
-/// layer asked NGX for. `(frame generation, super resolution, ray
-/// reconstruction)`; frame generation has no asked preset of its own, so
-/// without a driver override it reads as the driver's default model.
-pub(crate) fn effective_presets() -> (String, String, String) {
-    let over = driver_overrides();
-    // `asked` is a preset number; 0 means this layer asked for NGX's own
-    // default (so only a driver override differentiates the result).
-    let pick = |forced: Option<u32>, asked: u32| -> String {
-        match forced {
-            Some(v) if v != 0 => {
-                let eff = preset_name(v);
-                if asked == 0 || preset_name(asked) == eff {
-                    eff
-                } else {
-                    format!("{eff} (app {})", preset_name(asked))
-                }
-            }
-            _ => {
-                if asked == 0 {
-                    "driver default".to_owned()
-                } else {
-                    preset_name(asked)
-                }
-            }
+/// The presets this layer actually applied when it made its features, for
+/// the F9 panel: recorded at creation (SR/RR hints, FG by the driver
+/// override the layer relied on), not read live from the driver profile.
+/// `(frame generation, super resolution, ray reconstruction)`.
+static FG_USED: AtomicU32 = AtomicU32::new(u32::MAX);
+static SR_USED: AtomicU32 = AtomicU32::new(u32::MAX);
+static RR_USED: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// Records the frame-generation preset in effect for the feature just made:
+/// the driver override this layer read at creation (the driver applies it
+/// inside DLSS-G), or none when the driver default model runs.
+pub(crate) fn note_fg_preset(v: Option<u32>) {
+    FG_USED.store(v.unwrap_or(u32::MAX), Relaxed);
+}
+
+pub(crate) fn applied_presets() -> (String, String, String) {
+    let fg_used = FG_USED.load(Relaxed);
+    let fg = if fg_used == u32::MAX {
+        "driver default".to_owned()
+    } else {
+        preset_name(fg_used)
+    };
+    let sr_used = SR_USED.load(Relaxed);
+    let sr = if sr_used != u32::MAX {
+        preset_name(sr_used)
+    } else {
+        match NGX.get() {
+            Some(n) if n.preset != 0 => preset_name(n.preset),
+            Some(_) => "driver default".to_owned(),
+            None => "—".to_owned(),
         }
     };
-    let fg = match over.and_then(|o| o.fg) {
-        Some(v) if v != 0 => preset_name(v),
-        _ => "driver default".to_owned(),
+    let rr_used = RR_USED.load(Relaxed);
+    let rr = if rr_used != u32::MAX {
+        preset_name(rr_used)
+    } else {
+        match crate::rr::preset() {
+            0 => "driver default".to_owned(),
+            p => preset_name(p),
+        }
     };
-    let sr = match NGX.get() {
-        Some(n) => pick(over.and_then(|o| o.sr), n.preset),
-        None => "—".to_owned(),
-    };
-    let rr = pick(over.and_then(|o| o.rr), crate::rr::preset());
     (fg, sr, rr)
 }
 
@@ -1737,7 +1743,9 @@ fn make_feature(
                 c"RayReconstruction.Hint.Render.Preset.UltraPerformance",
                 c"RayReconstruction.Hint.Render.Preset.UltraQuality",
             ],
-            crate::rr::preset(),
+            // The NVIDIA app's driver preset governs when it set one; the
+            // layer's own RR preset is only the fallback.
+            driver_overrides().and_then(|o| o.rr).unwrap_or_else(|| crate::rr::preset()),
         )
     } else {
         (
@@ -1750,7 +1758,8 @@ fn make_feature(
                 c"DLSS.Hint.Render.Preset.UltraPerformance",
                 c"DLSS.Hint.Render.Preset.UltraQuality",
             ],
-            ngx.preset,
+            // As for RR: the driver profile's preset governs when set.
+            driver_overrides().and_then(|o| o.sr).unwrap_or(ngx.preset),
         )
     };
     for hint in hints {
@@ -1786,6 +1795,12 @@ fn make_feature(
         return None;
     }
     CREATED.fetch_add(1, Relaxed);
+    // Record what this feature actually runs with, for the F9 panel.
+    if packed.is_some() {
+        RR_USED.store(preset_val, Relaxed);
+    } else {
+        SR_USED.store(preset_val, Relaxed);
+    }
     tracing::info!(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),

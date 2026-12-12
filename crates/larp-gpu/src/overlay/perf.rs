@@ -485,11 +485,10 @@ mod sampler {
                 head.push(span(3, "fps", Tone::Dim));
             }
             let mut rows = vec![Row { band: Band::Head, spans: head }];
-            // The presets actually running: driver-forced (NVIDIA app) where
-            // set, else what the layer asked NGX for. FG has no asked preset
-            // of its own, so it reads as the driver's selection or default.
+            // The presets this layer actually applied at feature creation
+            // (driver-profile presets included, read then — not polled here).
             if crate::dlss::ngx().is_some() {
-                let (fg, sr, rr) = crate::dlss::effective_presets();
+                let (fg, sr, rr) = crate::dlss::applied_presets();
                 rows.push(line("FG preset", fg, Tone::Value));
                 rows.push(line("SR preset", sr, Tone::Value));
                 rows.push(line("RR preset", rr, Tone::Value));

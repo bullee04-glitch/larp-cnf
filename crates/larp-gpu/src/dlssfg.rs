@@ -1619,6 +1619,12 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
     };
     memory("right after the frame generation feature is made");
     let of = of?;
+    if matches!(made.generator, Generator::Dlss) {
+        // DLSS-G's preset is the driver's: record what this layer read from
+        // the driver profile for the F9 panel (the driver applies it inside
+        // the feature just made).
+        crate::dlss::note_fg_preset(crate::dlss::driver_overrides().and_then(|o| o.fg));
+    }
     FEATURES[made.generator.index()].fetch_add(1, Relaxed);
     match &of {
         Of::Ngx(_) => tracing::info!(
