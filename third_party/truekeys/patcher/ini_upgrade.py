@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""Brings a user's truekeys.ini up to a newer default, keeping the user's own changes.
+
+  ini_upgrade.py <truekeys.ini> [--default <new default>] [--previous <dir of earlier defaults>]
+                 [--dry-run]
+
+The patcher runs this on an existing truekeys.ini; it also runs by itself (an ini copied by hand,
+an update without re-patching).
+
+How: the defaults the project ever shipped are kept (config/previous/, plus the current one). The
+user's file started from one of them: the one it has the most binding lines in common with. Each
+section's binding lines ("Key = ..."; [options] lines too) are compared with that default:
+
+- a key whose lines the user didn't touch takes the new default's lines (new bindings arrive,
+  removed ones go);
+- a key the user changed, added or emptied keeps the user's lines exactly, in place of the new
+  default's;
+- sections the user added are kept; a section the new default dropped is kept only if the user
+  changed it.
+
+The file is rebuilt from the new default (its comments and order) with those keys put back. The old
+file is saved next to it first (truekeys.ini.before-<n>), and nothing is written when the file
+already matches the new default.
+"""
+import argparse, collections, os, re, sys
+
+HEADER = re.compile(r'^\s*\[\s*([^\]:]+?)\s*(?::\s*([^\]]*?)\s*)?\]\s*(?:#.*)?$')
+
+
+class Section:
+    def __init__(self, name, header):
+        self.name, self.header, self.lines = name, header, []
+
+    def entries(self):
+        """(key, value) of each binding line, in order (value without its comment, spaces collapsed)."""
+        return [e for e in (entry(line) for line in self.lines) if e]
+
+
+def entry(line):
+    """(key, value) for a binding line, None for comments and blanks."""
+    s = line.strip()
+    if not s or s.startswith('#') or s.startswith(';') or '=' not in s:
+        return None
+    key, value = s.split('=', 1)
+    value = value.split('#', 1)[0]
+    return key.strip(), ' '.join(value.split())
+
+
+def parse(text):
+    """Sections in file order; lines before the first header go in a section named ''."""
+    sections = [Section('', None)]
+    for line in text.splitlines():
+        m = HEADER.match(line)
+        if m:
+            sections.append(Section(m.group(1).strip().lower(), line))
+        else:
+            sections[-1].lines.append(line)
+    return sections
+
+
+def by_name(sections):
+    return {s.name: s for s in sections}
+
+
+def common(a, b):
+    """How many binding lines two parsed files share."""
+    sa, sb = by_name(a), by_name(b)
+    n = 0
+    for name, s in sa.items():
+        if name in sb:
+            n += sum((collections.Counter(s.entries()) & collections.Counter(sb[name].entries())).values())
+    return n
+
+
+def same_bindings(a, b):
+    sa, sb = by_name(a), by_name(b)
+    names = {n for n in sa if sa[n].entries()} | {n for n in sb if sb[n].entries()}
+    return all(n in sa and n in sb and collections.Counter(sa[n].entries()) == collections.Counter(sb[n].entries()) for n in names)
+
+
+def changed_keys(user, base):
+    """Keys whose lines differ between the user's section and the base's (added, removed, edited)."""
+    u, b = collections.Counter(user.entries()), collections.Counter(base.entries())
+    return {k for k, _ in (u - b) + (b - u)}
+
+
+def merge(user_text, base_text, new_text):
+    """The new default with the user's changes (relative to `base`) put back; and a list of them."""
+    user, base, new = parse(user_text), parse(base_text), parse(new_text)
+    su, sb = by_name(user), by_name(base)
+    kept = []
+    out = []
+    for sec in new:
+        if sec.header is not None:
+            out.append(sec.header)
+        u, b = su.get(sec.name), sb.get(sec.name)
+        keys = set()
+        if u is not None:
+            keys = changed_keys(u, b if b is not None else Section(sec.name, None))
+        placed = set()
+        lines = list(sec.lines)
+        # Trailing blank lines stay at the section's end, after anything appended.
+        tail = []
+        while lines and not lines[-1].strip():
+            tail.insert(0, lines.pop())
+        for line in lines:
+            e = entry(line)
+            if e and e[0] in keys:
+                if e[0] not in placed:
+                    placed.add(e[0])
+                    out.extend(user_lines(u, e[0]))
+                continue
+            out.append(line)
+        for key in sorted(keys - placed, key=lambda k: first_index(u, k)):
+            got = user_lines(u, key)
+            out.extend(got)
+            placed.add(key)
+        out.extend(tail)
+        if keys:
+            kept.append((sec.name or '(top)', sorted(keys)))
+    # Sections only the user has (or the new default dropped but the user changed).
+    new_names = {s.name for s in new}
+    for sec in user:
+        if sec.name in new_names or sec.header is None:
+            continue
+        b = sb.get(sec.name)
+        if b is not None and not changed_keys(sec, b):
+            continue
+        out.append('')
+        out.append(sec.header)
+        out.extend(sec.lines)
+        kept.append((sec.name, ['(whole section)']))
+    text = '\n'.join(out)
+    if new_text.endswith('\n') and not text.endswith('\n'):
+        text += '\n'
+    return text, kept
+
+
+def user_lines(section, key):
+    return [line for line in section.lines if (entry(line) or (None,))[0] == key]
+
+
+def first_index(section, key):
+    for i, line in enumerate(section.lines):
+        if (entry(line) or (None,))[0] == key:
+            return i
+    return 1 << 30
+
+
+def read(path):
+    with open(path, encoding='utf-8') as f:
+        return f.read()
+
+
+def load_defaults(previous_dir, new_text):
+    """Every shipped default (earlier ones, then the new one), as (name, text)."""
+    out = []
+    if previous_dir and os.path.isdir(previous_dir):
+        for name in sorted(os.listdir(previous_dir)):
+            if name.endswith('.ini'):
+                out.append((name, read(os.path.join(previous_dir, name))))
+    out.append(('current', new_text))
+    return out
+
+
+def upgrade(ini_path, new_text, previous_dir, dry_run=False, say=print):
+    """Upgrades `ini_path` in place. Returns what happened, for the caller's message."""
+    user_text = read(ini_path)
+    user = parse(user_text)
+    new = parse(new_text)
+    if same_bindings(user, new):
+        say(f'{ini_path}: up to date')
+        return 'current'
+    defaults = load_defaults(previous_dir, new_text)
+    name, base_text = max(defaults, key=lambda d: common(user, parse(d[1])))
+    merged, kept = merge(user_text, base_text, new_text)
+    if same_bindings(parse(merged), user) and name == 'current':
+        say(f'{ini_path}: your changes are all there is to keep; nothing to add')
+        return 'current'
+    say(f'{ini_path}: started from default {name}; '
+        + (f'keeping your changes to {sum(len(k) for _, k in kept)} key(s):' if kept else 'no changes of yours to keep'))
+    for section, keys in kept:
+        say(f'  [{section}] ' + ' '.join(keys))
+    if dry_run:
+        return 'dry-run'
+    n = 1
+    while os.path.exists(f'{ini_path}.before-{n}'):
+        n += 1
+    backup = f'{ini_path}.before-{n}'
+    os.replace(ini_path, backup)
+    tmp = ini_path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8', newline='') as f:
+        f.write(merged)
+    os.replace(tmp, ini_path)
+    say(f'{ini_path}: upgraded to the new default (the old file is {os.path.basename(backup)})')
+    return 'upgraded'
+
+
+def main():
+    here = os.path.dirname(os.path.abspath(__file__))
+    root = os.path.dirname(here)
+    find = lambda *c: next((os.path.join(root, *p) for p in c if os.path.exists(os.path.join(root, *p))), os.path.join(root, *c[0]))
+    ap = argparse.ArgumentParser(description='Upgrades a truekeys.ini to the new default, keeping your changes.')
+    ap.add_argument('ini', help='your truekeys.ini (next to the game)')
+    ap.add_argument('--default', default=find(('config', 'truekeys.ini'), ('truekeys.ini',)))
+    ap.add_argument('--previous', default=find(('config', 'previous'), ('previous',)))
+    ap.add_argument('--dry-run', action='store_true', help='only say what would change')
+    a = ap.parse_args()
+    if os.path.abspath(a.ini) == os.path.abspath(a.default):
+        sys.exit('that is the default file itself; give the one next to the game')
+    upgrade(a.ini, read(a.default), a.previous, a.dry_run)
+
+
+if __name__ == '__main__':
+    main()

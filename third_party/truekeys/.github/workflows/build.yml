@@ -1,0 +1,101 @@
+name: build
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    # 22.04: the Linux installer then runs on older distributions too (glibc 2.35).
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: rustup show
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pillow==11.3.0
+      - name: Linux libraries for the installer's window and file dialog
+        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libxkbcommon-dev
+      - name: Tests
+        run: |
+          cargo test --target x86_64-unknown-linux-gnu -p truekeys-host -p truekeys-controls -p truekeys-runtime
+          python3 -m unittest discover -s patcher
+      - name: Runtime (for the older patcher) and stand-in DLL (for the installer)
+        run: |
+          cargo build --release
+          cargo build --release -p truekeys-runtime --features standin --target-dir target/standin
+          cargo build --release -p truekeys-runtime --features pengvin --target-dir target/pengvin
+      - name: Icon library
+        run: python3 tools/build_icon_library.py
+      - name: Installer (Linux)
+        working-directory: installer
+        run: |
+          cargo test --target x86_64-unknown-linux-gnu
+          cargo build --release --target x86_64-unknown-linux-gnu
+      - name: Package
+        run: |
+          mkdir -p dist/truekeys/patcher dist/installer
+          cp target/x86_64-pc-windows-msvc/release/truekeys_runtime.dll out/input_icons_truekeys.gfx config/truekeys.ini dist/truekeys/
+          cp patcher/truekeys_patch.py patcher/ini_upgrade.py dist/truekeys/patcher/
+          cp -r config/previous dist/truekeys/previous
+          cp README.md LICENSE THIRD-PARTY.md dist/truekeys/
+          cp assets/kenney/License.txt dist/truekeys/Kenney-License.txt
+          cp installer/target/x86_64-unknown-linux-gnu/release/truekeys-installer dist/installer/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: truekeys
+          path: dist/truekeys
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-linux
+          path: dist/installer/truekeys-installer
+      # What the Windows installer carries, built once here.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: payload
+          path: |
+            target/standin/x86_64-pc-windows-msvc/release/truekeys_runtime.dll
+            out/input_icons_truekeys.gfx
+
+  installer-windows:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: rustup show
+      - uses: actions/download-artifact@v4
+        with:
+          name: payload
+      - name: Installer (Windows)
+        working-directory: installer
+        # The repository's cargo config links the runtime with rust-lld; the installer is a normal
+        # program and links with the MSVC linker here.
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: link.exe
+        run: cargo build --release --target x86_64-pc-windows-msvc
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-windows
+          path: installer/target/x86_64-pc-windows-msvc/release/truekeys-installer.exe
+
+  release:
+    # A version tag (v0.2.0 ...) publishes both installers as a release.
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, installer-windows]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/installer-windows/truekeys-installer.exe
+            artifacts/installer-linux/truekeys-installer
+          generate_release_notes: true
