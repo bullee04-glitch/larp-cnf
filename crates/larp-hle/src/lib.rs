@@ -54,7 +54,7 @@ pub use larp_gpu::mfg;
 pub use larp_gpu::ffx;
 pub use larp_gpu::fsr;
 pub use larp_gpu::sharpen;
-pub use larp_gpu::slfg;
+pub use larp_gpu::streamline;
 pub use larp_gpu::console;
 pub use larp_gpu::copyback;
 pub use larp_gpu::descriptor::translate_as_host;

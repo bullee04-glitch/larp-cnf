@@ -144,11 +144,43 @@ fn folders(paths: &[PathBuf]) -> String {
     if shown.is_empty() { "no folder".to_owned() } else { shown.join(", ") }
 }
 
+/// A Streamline file that is not there, and the folders looked for it in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StreamlineMissing {
+    file: &'static str,
+    searched: Vec<PathBuf>,
+}
+
+/// The folder Streamline's files are in if the interposer and every plugin
+/// of frame generation are there, else the first file missing (the search
+/// `crate::streamline` itself makes: `LARP_STREAMLINE_DIR`, else the
+/// `streamline` folder beside the program, then `dlss` and `LARP_DLSS_PATH`).
+fn find_streamline_runtime() -> Result<PathBuf, StreamlineMissing> {
+    const PLUGINS: [&str; 4] = ["sl.common.dll", "sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll"];
+    let mut searched = Vec::new();
+    if let Some(dir) = std::env::var_os("LARP_STREAMLINE_DIR").filter(|v| !v.is_empty()) {
+        searched.push(PathBuf::from(dir));
+    } else if let Some(exe_dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf())) {
+        searched.push(exe_dir.join("streamline"));
+        searched.push(exe_dir.join("dlss"));
+        if let Some(dlss) = std::env::var_os("LARP_DLSS_PATH").filter(|v| !v.is_empty()) {
+            searched.push(PathBuf::from(dlss));
+        }
+    }
+    let Some(dir) = searched.iter().find(|d| d.join("sl.interposer.dll").is_file()) else {
+        return Err(StreamlineMissing { file: "sl.interposer.dll", searched });
+    };
+    match PLUGINS.iter().find(|file| !dir.join(file).is_file()) {
+        Some(&file) => Err(StreamlineMissing { file, searched: vec![dir.clone()] }),
+        None => Ok(dir.clone()),
+    }
+}
+
 /// The one warning of [`fg_choice`]: each file missing, where it was looked
 /// for and what follows, then what to do on a line of its own. `streamline` is what
-/// `larp_hle::slfg::find_runtime` missed, `proxy` every path tried for the
+/// [`find_streamline_runtime`] missed, `proxy` every path tried for the
 /// unlocker's `winmm.dll`.
-fn fg_warning(missing: Missing, streamline: Option<&larp_hle::slfg::MissingFile>, proxy: &[PathBuf]) -> String {
+fn fg_warning(missing: Missing, streamline: Option<&StreamlineMissing>, proxy: &[PathBuf]) -> String {
     let mut lines = Vec::new();
     if matches!(missing, Missing::Proxy | Missing::Both) {
         lines.push(format!(
@@ -198,7 +230,7 @@ pub fn load_mfg() {
         return;
     }
     let backend_named = std::env::var_os("LARP_FG_BACKEND").is_some_and(|v| !v.to_string_lossy().trim().is_empty());
-    let streamline = larp_hle::slfg::find_runtime();
+    let streamline = find_streamline_runtime();
     let has_proxy = dll.is_some() || beside_proxy.is_some();
     let choice = fg_choice(true, backend_named, streamline.is_ok(), has_proxy);
     if let Some(missing) = choice.warn {
@@ -217,10 +249,11 @@ pub fn load_mfg() {
         if choice.streamline
             && let Ok(dir) = &streamline
         {
-            larp_hle::slfg::prefer();
+            // SAFETY: startup, before the host threads that read the env exist.
+            unsafe { std::env::set_var("LARP_MFG_UNLOCKER", proxy.as_os_str()) };
             tracing::info!(
                 streamline = %dir.display(),
-                "frame generation: Streamline backend picked for MFG Unlocker (LARP_FG_BACKEND is not set)"
+                "frame generation: Streamline is up for MFG Unlocker (LARP_FG_BACKEND is not set)"
             );
         }
         tracing::info!(
@@ -245,10 +278,11 @@ pub fn load_mfg() {
             if choice.streamline
                 && let Ok(dir) = &streamline
             {
-                larp_hle::slfg::prefer();
+                // SAFETY: startup, before the host threads that read the env exist.
+                unsafe { std::env::set_var("LARP_MFG_UNLOCKER", dll.as_os_str()) };
                 tracing::info!(
                     streamline = %dir.display(),
-                    "frame generation: Streamline backend picked for MFG Unlocker (LARP_FG_BACKEND is not set)"
+                    "frame generation: Streamline is up for MFG Unlocker (LARP_FG_BACKEND is not set)"
                 );
             }
             tracing::info!(path = %dll.display(), "MFG Unlocker loaded (Backspace opens its menu)");

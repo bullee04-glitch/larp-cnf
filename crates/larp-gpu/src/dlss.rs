@@ -58,6 +58,8 @@ use crate::object::This;
 /// (checked when the title loads; with neither, the title keeps its own).
 /// `LARP_UPSCALER=off` (or `0`, its number) leaves the title's own, unhooked.
 pub fn wanted() -> bool {
+    crate::streamline::load_mfg_unlocker();
+    crate::streamline::load_dlss_int8();
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| wanted_for(std::env::var("LARP_UPSCALER").ok().as_deref()))
 }
@@ -1188,6 +1190,7 @@ fn preset_name(preset: u32) -> String {
 /// Err: why DLSS is not used.
 pub fn prepare() -> Result<String, String> {
     let _zone = larp_tracy::zone!("upscaler: prepare");
+    crate::streamline::load_dlss_int8();
     let host = crate::host::host().ok_or("no host D3D12 device")?;
     let (module, core) = load_core()?;
     let init = export(module, c"NVSDK_NGX_D3D12_Init_ProjectID")?;

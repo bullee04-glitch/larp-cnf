@@ -171,7 +171,7 @@ pub fn status() -> String {
 /// which needs Reflex.
 fn wanted_now() -> u8 {
     let wanted = WANTED.load(Relaxed);
-    if wanted == Mode::Off as u8 && crate::slfg::live() && crate::dlssfg::asked_count() != 0 { Mode::On as u8 } else { wanted }
+    if wanted == Mode::Off as u8 && crate::streamline::active() && crate::dlssfg::dlss_wanted() { Mode::On as u8 } else { wanted }
 }
 
 fn api() -> Option<&'static Api> {
@@ -216,7 +216,7 @@ fn give(wanted: u8) {
             // names. The mode is the device's: a swap chain made later
             // takes it.
             let status = if api.streamline {
-                crate::slfg::reflex_set(u32::from(on) + u32::from(boost))
+                if crate::streamline::reflex_mode(u32::from(on) + u32::from(boost)) { 0 } else { -1 }
             } else {
                 unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) }
             };
@@ -242,7 +242,7 @@ fn give(wanted: u8) {
 fn load() -> Result<Api, String> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     let host = crate::host::host().ok_or("no host device")?;
-    if crate::slfg::reflex_ready() {
+    if crate::streamline::active() {
         unsafe extern "C" fn unused_mode(_: *mut c_void, _: *mut SleepMode) -> i32 {
             -1
         }
@@ -348,7 +348,7 @@ static REFUSED: AtomicU64 = AtomicU64::new(0);
 
 fn mark(api: &Api, frame: u64, kind: Kind) {
     if api.streamline {
-        if crate::slfg::pcl_marker(frame, kind as u32) != 0 {
+        if !crate::streamline::marker(kind as u32, frame) {
             REFUSED.fetch_add(1, Relaxed);
         }
         return;
@@ -391,7 +391,7 @@ pub fn tick_begin() {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         let refused = if api.streamline {
-            crate::slfg::reflex_sleep(frame) != 0
+            !crate::streamline::reflex_sleep(frame)
         } else {
             // SAFETY: the host device.
             unsafe { (api.sleep)(api.device as *mut c_void) != 0 }
