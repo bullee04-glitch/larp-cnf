@@ -3318,6 +3318,21 @@ mod game {
                 log.flush();
                 return false;
             }
+            // Menu-only reads its flag before anything installs: the look hook,
+            // weapon detours and native rebinding below are gameplay hooks
+            // and stay off; menu/map hooks still install.
+            let menu_only = {
+                let path = ini_path();
+                if sys::file_attributes(&path).is_none() {
+                    let _ = sys::write_file_atomic(&path, DEFAULT_INI.as_bytes());
+                }
+                sys::read_file(&path, 1 << 20)
+                    .map(|b| Config::parse(&String::from_utf8_lossy(&b)).0.menu_only)
+                    .unwrap_or(false)
+            };
+            if menu_only {
+                log.line("MENU-ONLY menu mouse only: look/weapons/native-rebind hooks stay off, the host owns gameplay input");
+            }
             let mut notes = Vec::new();
             let installed = hooks::install(base, host::hooks::game_size(), &mut notes);
             let l = alloc::format!(
@@ -3331,13 +3346,17 @@ mod game {
                 let l = alloc::format!("HOOKS {n}");
                 log.line(&l);
             }
-            match hooks::install_lookup(base, host::hooks::game_size()) {
-                Ok(()) => {
-                    log.line("WHEELMAP hidden mappings (the wheel's LB, focus mode's L3+R3, the radio menu's D-pad left) are caught as the game walks them and rebound natively");
-                }
-                Err(e) => {
-                    let l = alloc::format!("WHEELMAP lookups not hooked (the wheel will not stay open on its key): {e}");
-                    log.line(&l);
+            if menu_only {
+                log.line("WHEELMAP/DPADMAP native rebinding off (menu-only)");
+            } else {
+                match hooks::install_lookup(base, host::hooks::game_size()) {
+                    Ok(()) => {
+                        log.line("WHEELMAP hidden mappings (the wheel's LB, focus mode's L3+R3, the radio menu's D-pad left) are caught as the game walks them and rebound natively");
+                    }
+                    Err(e) => {
+                        let l = alloc::format!("WHEELMAP lookups not hooked (the wheel will not stay open on its key): {e}");
+                        log.line(&l);
+                    }
                 }
             }
             let installed_map = match hooks::install_map(base, host::hooks::game_size()) {
@@ -3355,7 +3374,10 @@ mod game {
                     false
                 }
             };
-            let weapons_ok = if !crate::weapons::functions_match(base, host::hooks::game_size()) {
+            let weapons_ok = if menu_only {
+                log.line("WEAPONS menu-only: equip detours off");
+                false
+            } else if !crate::weapons::functions_match(base, host::hooks::game_size()) {
                 log.line("WEAPONS the equip function is not the supported build's: weapon: targets off");
                 false
             } else {
@@ -3394,6 +3416,7 @@ mod game {
                     }
                 }
             };
+            if !menu_only {
             match hooks::install_look(base, host::hooks::game_size()) {
                 Ok(()) => {
                     crate::LOOK_HOOKED.store(true, core::sync::atomic::Ordering::Release);
@@ -3422,6 +3445,9 @@ mod game {
                     let l = alloc::format!("MOUSE vehicle camera auto-center not hooked ({e}): the game's auto-center stays");
                     log.line(&l);
                 }
+            }
+            } else {
+                log.line("MOUSE menu-only: look hook, host-camera bypass and auto-center stay off");
             }
             let mut state = Controls {
                 log,

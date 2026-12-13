@@ -64,8 +64,21 @@ pub extern "system" fn truekeys_start(image_base: usize) {
         log::line(format_args!("native host (PengVIn): no Windows underneath; the mouse comes from the display server"));
     }
     fs::init();
-    // SAFETY: the mapped supported image; every site's bytes are checked first.
-    unsafe { glyphs::install(image_base) };
+    if ini_menu_only() {
+        log::line(format_args!("menu-only: prompt glyph hooks off (the host draws its own prompts)"));
+    } else {
+        // SAFETY: the mapped supported image; every site's bytes are checked first.
+        unsafe { glyphs::install(image_base) };
+    }
+}
+
+/// Whether the bindings file asks for menu-only mode (`menu_only = on` under
+/// `[options]`): only the menu/map mouse hooks install then, and the prompt
+/// glyph hooks below stay off so the host's own prompts stand.
+fn ini_menu_only() -> bool {
+    fs::read("truekeys.ini", 1 << 20)
+        .map(|b| config::Config::parse(&alloc::string::String::from_utf8_lossy(&b)).0.menu_only)
+        .unwrap_or(false)
 }
 
 /// Whether PengVIn's own keyboard mode and its key prompts are in the game's code: it puts both in
