@@ -3087,10 +3087,4 @@ pub(crate) fn report(frames: f64) {
 }
 
 
-/// The frames asked to be generated to each of the title's (0 off, up to
-/// five), for Streamline's frame generation (`crate::slfg`), which says
-/// itself what the card gives.
-pub(crate) fn asked_count() -> u32 {
-    asked()
-}
 

@@ -709,6 +709,7 @@ extern "system" fn hook_eval_offset_hours(hours_ahead: f32, out: *mut WeatherEva
 
 /// Fix 3a: Align Stage-2 overtime release probe and `hold_until_epoch_sec` to
 /// the shifted `(clock + day_offset + time_offset)` domain.
+#[allow(clippy::neg_cmp_op_on_partial_ord)] // !(dur > 0.0) is the NaN guard below, on purpose
 extern "system" fn hook_update_overtime(allow_complete: u8) -> u8 {
     let t = at();
     let orig: extern "system" fn(u8) -> u8 =
