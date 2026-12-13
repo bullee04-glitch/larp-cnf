@@ -675,6 +675,7 @@ impl Spans {
 
 mod copy_stream;
 pub(crate) mod sendprep;
+mod sweepfree;
 
 /// The copies `copies` in the order they were taken, as the copy
 /// queue's runs: indices into `copies`, in order. The same bytes are the
@@ -1636,6 +1637,7 @@ pub(crate) fn shown_after_let_go(texture: &ID3D12Resource, slot: u32, by: &str) 
 pub(crate) fn retire<T: 'static>(object: T) {
     #[cfg(test)]
     run_retire_entry_hook();
+    let Some(object) = sweepfree::capture(object) else { return };
     if let Some(_gate) = try_enter_idle_retire_gate() {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
@@ -1757,6 +1759,7 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
 /// uploads/shadows) is handed to the bounded `larp-reaper` worker when enabled
 /// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
 fn bury(finished: u64) {
+    sweepfree::bury(finished);
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {
@@ -11135,7 +11138,11 @@ impl Host {
         if should_sweep_before_submit(behind, now, SWEPT.load(Ordering::Relaxed))
             && let Some(_guard) = try_enter_sweep(&SWEEPING)
         {
-            sweep();
+            if sweepfree::enabled() {
+                sweepfree::sweep();
+            } else {
+                sweep();
+            }
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
     }
