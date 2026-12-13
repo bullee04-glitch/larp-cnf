@@ -74,7 +74,11 @@ impl Host {
         unsafe {
             // `LARP_D3D12_DEBUG`: the debug layer, whose messages a
             // refused pipeline's error then carries.
-            if std::env::var_os("LARP_D3D12_DEBUG").is_some() {
+            if std::env::var_os("LARP_D3D12_DEBUG").is_some_and(|v| {
+                let s = v.to_string_lossy();
+                let s = s.trim().to_ascii_lowercase();
+                !s.is_empty() && !matches!(s.as_str(), "0" | "off" | "false" | "no")
+            }) {
                 let mut debug: Option<ID3D12Debug> = None;
                 if D3D12GetDebugInterface(&mut debug).is_ok()
                     && let Some(debug) = debug

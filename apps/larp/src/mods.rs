@@ -49,22 +49,30 @@ pub fn mfg_loaded() -> bool {
     larp_hle::mfg::external_loaded()
 }
 
+/// Whether `var` names a path the layer should honor: set, non-empty, and
+/// not an off value (`0`/`off`/`false`/`no` read as unset for path variables
+/// too, like the boolean asks).
+fn env_path_set(var: &str) -> bool {
+    std::env::var_os(var).is_some_and(|v| {
+        let s = v.to_string_lossy();
+        let s = s.trim().to_ascii_lowercase();
+        !s.is_empty() && !matches!(s.as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
 /// Whether MFG Unlocker is asked for: `LARP_MFG_UNLOCKER=1`/`true`/`on` (the
 /// environment's, or the settings menu's start option) or
 /// `LARP_MFG_UNLOCKER_DLL`.
 fn mfg_asked() -> bool {
-    std::env::var_os("LARP_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty()) || larp_hle::mfg::enabled()
+    env_path_set("LARP_MFG_UNLOCKER_DLL") || larp_hle::mfg::enabled()
 }
 
 /// Where an external MFG Unlocker DLL (`winmm.dll` or `MFGUnlocker.dll`) is
 /// looked for, in order: `LARP_MFG_UNLOCKER_DLL` alone when set, else the
 /// `mfg` folders, falling back to a `winmm.dll` proxy beside `larp.exe`.
 fn mfg_candidates() -> Vec<PathBuf> {
-    if let Some(explicit) = std::env::var_os("LARP_MFG_UNLOCKER_DLL")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-    {
-        return vec![explicit];
+    if env_path_set("LARP_MFG_UNLOCKER_DLL") {
+        return vec![PathBuf::from(std::env::var_os("LARP_MFG_UNLOCKER_DLL").unwrap())];
     }
     let mut dirs = Vec::new();
     let mut bin_winmm = None;
@@ -217,7 +225,7 @@ pub fn load_mfg() {
     if !mfg_asked() {
         return;
     }
-    let explicit_dll = std::env::var_os("LARP_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty());
+    let explicit_dll = env_path_set("LARP_MFG_UNLOCKER_DLL");
     let searched = mfg_candidates();
     let dll = searched.iter().find(|p| p.is_file()).cloned();
     let beside_proxy = (!explicit_dll).then(|| WINMM_PROXY.get().cloned()).flatten();
@@ -806,7 +814,7 @@ mod fg_choice_tests {
 
     #[test]
     fn mfg_candidates_falls_back_to_winmm_beside_exe() {
-        if std::env::var_os("LARP_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty()) {
+        if env_path_set("LARP_MFG_UNLOCKER_DLL") {
             return;
         }
         let cands = mfg_candidates();
